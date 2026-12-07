@@ -1018,53 +1018,81 @@ const digits = (n: number): number =>
   n < 10 ? 1 : n < 100 ? 2 : n < 1000 ? 3 : n < 10000 ? 4 : String(n).length;
 const chars = (d: number): number => (d < 0 ? 1 + digits(-d) : digits(d));
 
-// Finished path commands for the two common relative moves (same row, next
-// row) with the `h-1` return, keyed by (dy, dx) for one output width: the
-// coordinates never change between symbols of the same size, so the number
-// formatting is paid once per distinct move.
-let svgCache: { W: number; cmds: string[] } | undefined;
+// Finished path commands for the common run: a short run (n < 10) reached by a
+// relative move within its row or from the row above, whose start (x >= 10)
+// makes `h-n` the shorter way back. Keyed by (dy, dx, n) for one output width
+// and run height, so number formatting is paid once per distinct command.
+let svgCache: { W: number; h: number; cmds: string[] } | undefined;
 
 function renderSvg(r: Raster, optimize: boolean): string {
   const { m, W, map } = r;
   const { words, v } = m;
-  if (svgCache === undefined || svgCache.W !== W) svgCache = { W, cmds: new Array(4 * W) };
-  const cmds = svgCache.cmds;
-  let out = `<svg viewBox="0 0 ${W} ${W}" xmlns="http://www.w3.org/2000/svg">`;
+  let cmds: string[] = [];
+  // crispEdges: a QR is displayed at arbitrary, often non-integer, scales;
+  // anti-aliased module edges blur it without helping any reader.
+  let out = `<svg viewBox="0 0 ${W} ${W}" xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges">`;
   let pathData = '';
   let prevX = 0;
   let prevY = 0;
   let hasPrev = false;
-  for (let y = 0; y < W; y++) {
+  for (let y = 0; y < W;) {
     const my = map[y];
-    if (my < 0) continue;
+    if (my < 0) {
+      y++;
+      continue;
+    }
     const base = my * words;
-    for (let x = 0; x < W; x++) {
-      const mx = map[x];
-      if (mx < 0 || !((v[base + (mx >>> 5)] >>> (mx & 31)) & 1)) continue;
-      if (!optimize) {
+    if (!optimize) {
+      for (let x = 0; x < W; x++) {
+        const mx = map[x];
+        if (mx < 0 || !((v[base + (mx >>> 5)] >>> (mx & 31)) & 1)) continue;
         out += `<rect x="${x}" y="${y}" width="1" height="1" />`;
+      }
+      y++;
+      continue;
+    }
+    // Output rows of one module row are identical (scale > 1): draw them at once.
+    let h = 1;
+    while (y + h < W && map[y + h] === my) h++;
+    if (svgCache === undefined || svgCache.W !== W || svgCache.h !== h)
+      svgCache = { W, h, cmds: new Array(2 * (2 * W + 1) * 9) };
+    cmds = svgCache.cmds;
+    // One closed rectangle per run of dark modules in the row, instead of one
+    // square per module. After `Z` the pen is back at the run's start.
+    for (let x = 0; x < W;) {
+      const mx = map[x];
+      if (mx < 0 || !((v[base + (mx >>> 5)] >>> (mx & 31)) & 1)) {
+        x++;
         continue;
       }
-      // The shorter move wins, relative on ties; only the winner is built.
-      const dx = x - prevX;
-      const dy = y - prevY;
-      let cmd: string;
-      if (hasPrev && x >= 10 && dy <= 1 && chars(dx) + 1 <= digits(x) + digits(y)) {
-        const k = (2 * dy + 1) * W + dx;
-        cmd = cmds[k];
-        if (cmd === undefined) cmd = cmds[k] = `m${dx} ${dy}h1v1h-1Z`;
-      } else {
-        let mv: string;
-        if (hasPrev) {
-          mv = chars(dx) + chars(dy) <= digits(x) + digits(y) ? `m${dx} ${dy}` : `M${x} ${y}`;
-        } else mv = `M${x} ${y}`;
-        cmd = `${mv}h1v1${x < 10 ? `H${x}` : 'h-1'}Z`;
+      const start = x;
+      x++;
+      while (x < W) {
+        const nx = map[x];
+        if (nx < 0 || !((v[base + (nx >>> 5)] >>> (nx & 31)) & 1)) break;
+        x++;
       }
-      pathData += cmd;
-      prevX = x;
+      const n = x - start;
+      // The shorter move wins, relative on ties.
+      const dx = start - prevX;
+      const dy = y - prevY;
+      const relative = hasPrev && chars(dx) + chars(dy) <= digits(start) + digits(y);
+      if (relative && start >= 10 && n < 10 && (dy === 0 || dy === h)) {
+        const k = ((dy === 0 ? 0 : 2 * W + 1) + dx + W) * 9 + n - 1;
+        let cmd = cmds[k];
+        if (cmd === undefined) cmd = cmds[k] = `m${dx} ${dy}h${n}v${h}h-${n}Z`;
+        pathData += cmd;
+      } else {
+        const mv = relative ? `m${dx} ${dy}` : `M${start} ${y}`;
+        // Back to the run's start: `H{start}` or `h-{n}`, whichever is shorter.
+        const back = digits(start) <= digits(n) ? `H${start}` : `h-${n}`;
+        pathData += `${mv}h${n}v${h}${back}Z`;
+      }
+      prevX = start;
       prevY = y;
       hasPrev = true;
     }
+    y += h;
   }
   if (optimize) out += `<path d="${pathData}"/>`;
   return out + '</svg>';
