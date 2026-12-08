@@ -146,7 +146,7 @@ export type SvgQrOpts = { optimize?: boolean | undefined };
 /** QR Code generation options. */
 export type QrOpts = {
   ecc?: ErrorCorrection | undefined;
-  encoding?: EncodingType | undefined;
+  encoding?: EncodingType | 'mixed' | undefined;
   textEncoder?: (text: string) => Uint8Array;
   version?: number | undefined;
   mask?: number | undefined;
@@ -373,7 +373,105 @@ const ALNUM_VAL: Int8Array = /* @__PURE__ */ (() => {
   return t;
 })();
 
-// Segment bits + terminator + padding + RS interleaving.
+// One run of the payload in a single mode; `utf8` holds a byte run's bytes.
+type Segment = { type: EncodingType; text: string; utf8: Uint8Array | undefined };
+const MODES: EncodingType[] = ['numeric', 'alphanumeric', 'byte'];
+
+// Payload bits of `len` characters (bytes for byte mode), without the header.
+const dataBits = (type: EncodingType, len: number): number =>
+  type === 'numeric'
+    ? Math.floor(len / 3) * 10 + [0, 4, 7][len % 3]
+    : type === 'alphanumeric'
+      ? Math.floor(len / 2) * 11 + (len % 2) * 6
+      : len * 8;
+
+// Fewest-bits split of text into numeric / alphanumeric / byte segments for
+// one version class (header sizes differ per class). Shortest path over
+// (character, mode) states as in Nayuki's "Optimal text segmentation for QR
+// Codes": costs are in 1/6 bits so the 10/3 and 11/2 bit rates stay
+// integral, and a segment is rounded up to whole bits where it ends.
+function segmentText(text: string, verClass: number): Segment[] {
+  const n = text.length;
+  if (!n) return [{ type: 'numeric', text, utf8: undefined }];
+  const head = MODES.map((t) => (4 + LENGTH_BITS[t][verClass]) * 6);
+  const ceil6 = (x: number) => Math.ceil(x / 6) * 6;
+  // from[i * 3 + m]: mode of char i on the cheapest path that is in mode m after it.
+  const from = new Int8Array(n * 3);
+  let cost = head;
+  for (let i = 0; i < n; i++) {
+    const c = text.charCodeAt(i);
+    const v = ALNUM_VAL[c]; // undefined past 127
+    // UTF-8 bytes per UTF-16 unit: a surrogate pair is 2 + 2. A lone
+    // surrogate (3 bytes) is undercounted, which can only cost optimality:
+    // capacity is checked against the encoded bytes.
+    const ext = [
+      v >= 0 && v < 10 ? cost[0] + 20 : Infinity,
+      v >= 0 ? cost[1] + 33 : Infinity,
+      cost[2] + (c < 0x80 ? 48 : c < 0x800 || (c & 0xf800) === 0xd800 ? 96 : 144),
+    ];
+    // Or end the segment after char i and open one in another mode.
+    cost = ext.slice();
+    for (let to = 0; to < 3; to++) {
+      from[i * 3 + to] = to;
+      for (let m = 0; m < 3; m++) {
+        const sw = ceil6(ext[m]) + head[to];
+        if (sw < cost[to]) {
+          cost[to] = sw;
+          from[i * 3 + to] = m;
+        }
+      }
+    }
+  }
+  let mode = 0;
+  for (let m = 1; m < 3; m++) if (ceil6(cost[m]) < ceil6(cost[mode])) mode = m;
+  const modes = new Int8Array(n);
+  for (let i = n - 1; i >= 0; i--) modes[i] = mode = from[i * 3 + mode];
+  const res: Segment[] = [];
+  for (let i = 0, j = 1; i < n; i = j++) {
+    while (j < n && modes[j] === modes[i]) j++;
+    const type = MODES[modes[i]];
+    const part = text.slice(i, j);
+    res.push({
+      type,
+      text: part,
+      utf8: type === 'byte' ? new TextEncoder().encode(part) : undefined,
+    });
+  }
+  return res;
+}
+
+// encoding: 'mixed': the smallest version (or the given one) that holds the
+// optimal split for its version class, and the encoded payload.
+function encodeMixed(
+  text: string,
+  ecc: ErrorCorrection,
+  ver: number | undefined
+): [number, Uint8Array] {
+  // Every character costs at least 10/3 bits (numeric): reject text that can
+  // never fit before segmenting it.
+  if (text.length * 10 > capacity(ver === undefined ? 40 : ver, ecc).capacity * 3)
+    err('Capacity overflow');
+  const classSegments: Segment[][] = [];
+  const fits = (ver: number): Segment[] | undefined => {
+    const cls = Math.floor((ver + 7) / 17);
+    const segs = classSegments[cls] || (classSegments[cls] = segmentText(text, cls));
+    let bits = 0;
+    for (const { type, text, utf8 } of segs) {
+      const lengthBits = LENGTH_BITS[type][cls];
+      const dataLen = type === 'byte' ? utf8!.length : text.length;
+      if (dataLen >= 1 << lengthBits) return;
+      bits += 4 + lengthBits + dataBits(type, dataLen);
+    }
+    return bits <= capacity(ver, ecc).capacity ? segs : undefined;
+  };
+  let segs: Segment[] | undefined;
+  if (ver !== undefined) segs = fits(ver);
+  else for (ver = 1; ver <= 40 && !(segs = fits(ver)); ver++);
+  if (!segs) return err('Capacity overflow');
+  return [ver!, encodeSegments(ver!, ecc, segs)];
+}
+
+// Single-segment payload: the default encoding.
 function encodeData(
   ver: number,
   ecc: ErrorCorrection,
@@ -381,10 +479,12 @@ function encodeData(
   type: EncodingType,
   utf8: Uint8Array | undefined
 ): Uint8Array {
+  return encodeSegments(ver, ecc, [{ type, text, utf8 }]);
+}
+
+// Segment bits + terminator + padding + RS interleaving.
+function encodeSegments(ver: number, ecc: ErrorCorrection, segments: Segment[]): Uint8Array {
   const cap = capacity(ver, ecc);
-  const lengthBits = LENGTH_BITS[type][Math.floor((ver + 7) / 17)];
-  const dataLen = type === 'byte' ? utf8!.length : text.length;
-  if (dataLen >= 1 << lengthBits) err('Capacity overflow');
   const bytes = new Uint8Array(cap.capacity >>> 3);
   // MSB-first bit accumulator, flushed a byte at a time. Pushes are <= 16
   // bits and flushing keeps acc below 8 bits, so it never nears 32. Writes
@@ -397,19 +497,24 @@ function encodeData(
     acc = (acc << len) | value;
     for (accBits += len; accBits >= 8;) bytes[bytePos++] = (acc >>> (accBits -= 8)) & 0xff;
   };
-  push(MODE_BITS[type], 4);
-  push(dataLen, lengthBits);
-  if (type === 'numeric') {
-    for (let i = 0; i < dataLen; i += 3) {
-      const n = Math.min(3, dataLen - i);
-      push(Number(text.slice(i, i + n)), [0, 4, 7, 10][n]);
+  for (const { type, text, utf8 } of segments) {
+    const lengthBits = LENGTH_BITS[type][Math.floor((ver + 7) / 17)];
+    const dataLen = type === 'byte' ? utf8!.length : text.length;
+    if (dataLen >= 1 << lengthBits) err('Capacity overflow');
+    push(MODE_BITS[type], 4);
+    push(dataLen, lengthBits);
+    if (type === 'numeric') {
+      for (let i = 0; i < dataLen; i += 3) {
+        const n = Math.min(3, dataLen - i);
+        push(Number(text.slice(i, i + n)), [0, 4, 7, 10][n]);
+      }
+    } else if (type === 'alphanumeric') {
+      for (let i = 0; i + 1 < dataLen; i += 2)
+        push(ALNUM_VAL[text.charCodeAt(i)] * 45 + ALNUM_VAL[text.charCodeAt(i + 1)], 11);
+      if (dataLen & 1) push(ALNUM_VAL[text.charCodeAt(dataLen - 1)], 6);
+    } else {
+      for (let i = 0; i < utf8!.length; i++) push(utf8![i], 8);
     }
-  } else if (type === 'alphanumeric') {
-    for (let i = 0; i + 1 < dataLen; i += 2)
-      push(ALNUM_VAL[text.charCodeAt(i)] * 45 + ALNUM_VAL[text.charCodeAt(i + 1)], 11);
-    if (dataLen & 1) push(ALNUM_VAL[text.charCodeAt(dataLen - 1)], 6);
-  } else {
-    for (let i = 0; i < utf8!.length; i++) push(utf8![i], 8);
   }
   let bitPos = bytePos * 8 + accBits;
   if (bitPos > cap.capacity) err('Capacity overflow');
@@ -1207,7 +1312,11 @@ export function encodeQR(
   if (ver !== undefined) ver = asVersion(ver);
   const ecc = opts.ecc !== undefined ? opts.ecc : 'medium';
   if (!ECC_LEVELS.includes(ecc)) err(`invalid ecc=${ecc}`);
-  const encoding = opts.encoding !== undefined ? opts.encoding : detectType(text);
+  // 'mixed' opts into multiple segments; the default stays one segment in
+  // the smallest single mode (see README "Single Segment Encoding").
+  const mixed = opts.encoding === 'mixed';
+  const encoding =
+    opts.encoding === undefined || opts.encoding === 'mixed' ? detectType(text) : opts.encoding;
   if (!LENGTH_BITS[encoding]) err(`invalid encoding=${encoding}`);
   if (encoding !== 'byte') {
     const limit = encoding === 'numeric' ? 10 : ALPHANUMERIC.length;
@@ -1222,40 +1331,47 @@ export function encodeQR(
   if (opts.mask !== undefined && (asNum(opts.mask, 'opts.mask') < 0 || opts.mask > 7))
     err(`invalid mask=${opts.mask}`);
   const textEncoder = opts.textEncoder;
-  // Reject impossible built-in UTF-8 payloads before TextEncoder duplicates a
-  // potentially huge input. A custom encoder may intentionally emit fewer
-  // bytes, so its output remains the source of truth.
-  if (encoding === 'byte' && textEncoder === undefined) {
-    const maxBytes = byteCapacity(ver === undefined ? 40 : ver, ecc);
-    if (text.length > maxBytes || utf8Length(text) > maxBytes) err('Capacity overflow');
-  }
-  const utf8 =
-    encoding === 'byte'
-      ? (textEncoder !== undefined ? textEncoder : (s: string) => new TextEncoder().encode(s))(text)
-      : undefined;
-  if (utf8 !== undefined && !_isBytes(utf8))
-    throw new TypeError(`"opts.textEncoder" expected Uint8Array, got type=${typeof utf8}`);
-  const dataLen = encoding === 'byte' ? utf8!.length : text.length;
-  // Encoded payload bit count, for capacity checks without encoding.
-  const encodedBits =
-    encoding === 'numeric'
-      ? Math.floor(dataLen / 3) * 10 + [0, 4, 7][dataLen % 3]
-      : encoding === 'alphanumeric'
-        ? Math.floor(dataLen / 2) * 11 + (dataLen % 2) * 6
-        : dataLen * 8;
-  if (ver === undefined) {
-    for (ver = 1; ver <= 40; ver++) {
-      const lengthBits = LENGTH_BITS[encoding][Math.floor((ver + 7) / 17)];
-      if (dataLen < 1 << lengthBits && 4 + lengthBits + encodedBits <= capacity(ver, ecc).capacity)
-        break;
-    }
-    if (ver > 40) err('Capacity overflow');
+  let data: Uint8Array;
+  if (mixed) {
+    // Byte segments are sized as UTF-8; a custom encoder would change that.
+    if (textEncoder !== undefined) err('"opts.textEncoder" is not supported with encoding=mixed');
+    [ver, data] = encodeMixed(text, ecc, ver);
   } else {
-    const lengthBits = LENGTH_BITS[encoding][Math.floor((ver + 7) / 17)];
-    if (dataLen >= 1 << lengthBits || 4 + lengthBits + encodedBits > capacity(ver, ecc).capacity)
-      err('Capacity overflow');
+    // Reject impossible built-in UTF-8 payloads before TextEncoder duplicates a
+    // potentially huge input. A custom encoder may intentionally emit fewer
+    // bytes, so its output remains the source of truth.
+    if (encoding === 'byte' && textEncoder === undefined) {
+      const maxBytes = byteCapacity(ver === undefined ? 40 : ver, ecc);
+      if (text.length > maxBytes || utf8Length(text) > maxBytes) err('Capacity overflow');
+    }
+    const utf8 =
+      encoding === 'byte'
+        ? (textEncoder !== undefined ? textEncoder : (s: string) => new TextEncoder().encode(s))(
+            text
+          )
+        : undefined;
+    if (utf8 !== undefined && !_isBytes(utf8))
+      throw new TypeError(`"opts.textEncoder" expected Uint8Array, got type=${typeof utf8}`);
+    const dataLen = encoding === 'byte' ? utf8!.length : text.length;
+    // Encoded payload bit count, for capacity checks without encoding.
+    const encodedBits = dataBits(encoding, dataLen);
+    if (ver === undefined) {
+      for (ver = 1; ver <= 40; ver++) {
+        const lengthBits = LENGTH_BITS[encoding][Math.floor((ver + 7) / 17)];
+        if (
+          dataLen < 1 << lengthBits &&
+          4 + lengthBits + encodedBits <= capacity(ver, ecc).capacity
+        )
+          break;
+      }
+      if (ver > 40) err('Capacity overflow');
+    } else {
+      const lengthBits = LENGTH_BITS[encoding][Math.floor((ver + 7) / 17)];
+      if (dataLen >= 1 << lengthBits || 4 + lengthBits + encodedBits > capacity(ver, ecc).capacity)
+        err('Capacity overflow');
+    }
+    data = encodeData(ver, ecc, text, encoding, utf8);
   }
-  const data = encodeData(ver, ecc, text, encoding, utf8);
   const m = drawSymbol(ver, ecc, data, opts.mask);
   const border = opts.border === undefined ? 2 : asNum(opts.border, 'opts.border');
   // A quiet zone is required (ISO/IEC 18004:2024 §5.3.8). Consumers that
@@ -1322,8 +1438,20 @@ export const _tests: {
   penalty: typeof penalty;
   drawSymbol: typeof drawSymbol;
   encodeData: typeof encodeData;
+  segmentText: typeof segmentText;
   rsEcc: typeof rsEcc;
   detectType: typeof detectType;
   EC_CODE: typeof EC_CODE;
   versionBits: typeof versionBits;
-} = { mat, matGet, penalty, drawSymbol, encodeData, rsEcc, detectType, EC_CODE, versionBits };
+} = {
+  mat,
+  matGet,
+  penalty,
+  drawSymbol,
+  encodeData,
+  segmentText,
+  rsEcc,
+  detectType,
+  EC_CODE,
+  versionBits,
+};

@@ -58,8 +58,8 @@ All options:
 ```ts
 type QrOpts = {
   ecc?: 'low' | 'medium' | 'quartile' | 'high'; // error correction: 7%, 15% (default), 25%, 30%
-  encoding?: 'numeric' | 'alphanumeric' | 'byte'; // smallest fit is picked automatically
-  textEncoder?: (text: string) => Uint8Array; // custom text-to-bytes encoder for 'byte' mode
+  encoding?: 'numeric' | 'alphanumeric' | 'byte' | 'mixed'; // smallest fit is picked automatically
+  textEncoder?: (text: string) => Uint8Array; // custom text-to-bytes encoder for 'byte' mode (not 'mixed')
   version?: number; // 1..40, QR code version; smallest fit is picked automatically
   mask?: number; // 0..7, mask number; best is picked automatically
   border?: number; // border (quiet zone) size in modules, default 2
@@ -95,6 +95,19 @@ Example output:
 ██ █▄▄▄█ ██ ██ ▀ ▄▀ ▀█▄ ▀  ▀ ▄ ██
 ██▄▄▄▄▄▄▄█▄▄▄████▄█▄██▄██▄█▄█████
 ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+```
+
+By default the whole text is one segment in the smallest mode that holds every character, so a
+single lowercase letter makes everything byte mode (8 bits/char). `encoding: 'mixed'` instead splits
+the text into numeric, alphanumeric and byte segments with the fewest total bits, which often
+gives a smaller version for texts like payment codes or URLs with long digit runs:
+
+```js
+import encodeQR from 'qr';
+
+const spayd = 'SPD*1.0*ACC:CZ5855000000001265098001*AM:480.50*CC:CZK*X-VS:1234567890*MSG:Order 7k2m9x4q';
+encodeQR(spayd, 'raw'); // version 6 (41x41 modules + border)
+encodeQR(spayd, 'raw', { encoding: 'mixed' }); // version 5 (37x37 modules + border)
 ```
 
 ## Decoding
@@ -205,8 +218,10 @@ We mitigate these risks by:
 
 - **Cross-Testing:** We currently cross-test against python-qrcode, which is closer to the specification
   than some JavaScript implementations.
-- **Single Segment Encoding:** We always use single-segment encoding.
+- **Single Segment Encoding:** We use single-segment encoding by default.
   While this may not be the most optimal for performance, it reduces the amount of fingerprinting data.
+  `encoding: 'mixed'` is opt-in: its segment boundaries are a deterministic function of the text
+  (optimal split, ties resolved the same way), but they are still more data to fingerprint.
 
 TODO: **Testing Against Multiple Libraries:** To further improve security and reduce fingerprinting, we can
 cross-test against three to four popular libraries.

@@ -10,6 +10,7 @@ import './encode.test.ts';
 import './gif.test.ts';
 import './imgcoder/imgcoder.test.ts';
 // import './jpg.test.ts';
+import './mixed.test.ts';
 import './png.test.ts';
 import './polyfill.test.ts';
 import './qr.test.ts';
