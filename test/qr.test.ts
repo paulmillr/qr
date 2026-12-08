@@ -895,4 +895,56 @@ it('Full API test url', () => {
   deepStrictEqual(q, exp);
 });
 
+// Replays an optimized SVG's single path (closed rectangles built from M/m,
+// h/v and H/h-, Z) into a dark-module matrix.
+const svgToRaw = (svg: string): boolean[][] => {
+  const W = Number(/viewBox="0 0 (\d+) /.exec(svg)![1]);
+  const d = /<path d="([^"]*)"\/>/.exec(svg)![1];
+  const out = Array.from({ length: W }, () => new Array<boolean>(W).fill(false));
+  let x = 0;
+  let y = 0;
+  let w = 0;
+  let h = 0;
+  for (const [, cmd, a, b] of d.matchAll(/([MmhvHZ])(-?\d+)?(?: (-?\d+))?/g)) {
+    if (cmd === 'M' || cmd === 'm') {
+      x = cmd === 'M' ? Number(a) : x + Number(a);
+      y = cmd === 'M' ? Number(b) : y + Number(b);
+      w = 0;
+      h = 0;
+    } else if (cmd === 'h' && Number(a) > 0) w = Number(a);
+    else if (cmd === 'v') h = Number(a);
+    else if (cmd === 'Z')
+      for (let dy = 0; dy < h; dy++) for (let dx = 0; dx < w; dx++) out[y + dy][x + dx] = true;
+  }
+  return out;
+};
+
+it('svg path draws exactly the dark modules', () => {
+  const texts = [
+    'HELLO WORLD',
+    'https://github.com/paulmillr/qr',
+    'SPD*1.0*ACC:CZ6508000000192000145399*AM:450.00*CC:CZK*X-VS:1234567890*MSG:Order w9aabtii3bxya7hlg8cv0gkw',
+    'H'.repeat(768),
+  ];
+  const options = [{}, { border: 4 }, { scale: 3 }, { border: 1, scale: 2 }];
+  for (const text of texts)
+    for (const opts of options)
+      deepStrictEqual(svgToRaw(encodeQR(text, 'svg', opts)), encodeQR(text, 'raw', opts));
+});
+
+it('svg merges runs of dark modules and renders crisp edges', () => {
+  const text = 'https://github.com/paulmillr/qr';
+  const raw = encodeQR(text, 'raw');
+  const darkModules = raw.flat().filter(Boolean).length;
+  let runs = 0;
+  for (const row of raw) for (let x = 0; x < row.length; x++) if (row[x] && !row[x - 1]) runs++;
+  const svg = encodeQR(text, 'svg');
+  deepStrictEqual(svg.includes('shape-rendering="crispEdges"'), true);
+  deepStrictEqual(svg.match(/Z/g)!.length, runs);
+  // optimize: false still emits one <rect> per dark module.
+  const plain = encodeQR(text, 'svg', { optimize: false });
+  deepStrictEqual(plain.includes('shape-rendering="crispEdges"'), true);
+  deepStrictEqual(plain.match(/<rect /g)!.length, darkModules);
+});
+
 it.runWhen(import.meta.url);
