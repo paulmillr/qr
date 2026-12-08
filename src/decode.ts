@@ -612,20 +612,21 @@ const copyWords = (
   n: number
 ) => {
   const words = new Int32Array(data.buffer, byteStart, n);
+  const end = Math.min(n, out.length) - 3;
   let i = 0;
-  for (; i + 3 < n; i += 4) {
+  for (; i < end; i += 4) {
     const p = words[i];
     const q = words[i + 1];
     const r = words[i + 2];
     const s = words[i + 3];
-    out[i] = ((p & 255) + ((p >>> 7) & 510) + ((p >>> 16) & 255)) >> 2;
-    out[i + 1] = ((q & 255) + ((q >>> 7) & 510) + ((q >>> 16) & 255)) >> 2;
-    out[i + 2] = ((r & 255) + ((r >>> 7) & 510) + ((r >>> 16) & 255)) >> 2;
-    out[i + 3] = ((s & 255) + ((s >>> 7) & 510) + ((s >>> 16) & 255)) >> 2;
+    out[i] = ((p & 255) + ((p >> 7) & 510) + ((p >> 16) & 255)) >> 2;
+    out[i + 1] = ((q & 255) + ((q >> 7) & 510) + ((q >> 16) & 255)) >> 2;
+    out[i + 2] = ((r & 255) + ((r >> 7) & 510) + ((r >> 16) & 255)) >> 2;
+    out[i + 3] = ((s & 255) + ((s >> 7) & 510) + ((s >> 16) & 255)) >> 2;
   }
   for (; i < n; i++) {
     const p = words[i];
-    out[i] = ((p & 255) + ((p >>> 7) & 510) + ((p >>> 16) & 255)) >> 2;
+    out[i] = ((p & 255) + ((p >> 7) & 510) + ((p >> 16) & 255)) >> 2;
   }
 };
 // Luma of three-byte pixels from their words: three words carry four pixels, so a pixel's
@@ -637,16 +638,17 @@ const copyTriples = (
   n: number
 ) => {
   const words = new Int32Array(data.buffer, byteStart, (3 * n) >> 2);
+  const end = Math.min(n, out.length) - 3;
   let i = 0;
   let w = 0;
-  for (; i + 3 < n; i += 4, w += 3) {
+  for (; i < end; i += 4, w += 3) {
     const a = words[w];
     const b = words[w + 1];
     const c = words[w + 2];
-    out[i] = ((a & 255) + ((a >>> 7) & 510) + ((a >>> 16) & 255)) >> 2;
-    out[i + 1] = ((a >>> 24) + ((b & 255) << 1) + ((b >>> 8) & 255)) >> 2;
-    out[i + 2] = (((b >>> 16) & 255) + ((b >>> 23) & 510) + (c & 255)) >> 2;
-    out[i + 3] = (((c >>> 8) & 255) + ((c >>> 15) & 510) + (c >>> 24)) >> 2;
+    out[i] = ((a & 255) + ((a >> 7) & 510) + ((a >> 16) & 255)) >> 2;
+    out[i + 1] = ((a >>> 24) + ((b & 255) << 1) + ((b >> 8) & 255)) >> 2;
+    out[i + 2] = (((b >> 16) & 255) + ((b >> 23) & 510) + (c & 255)) >> 2;
+    out[i + 3] = (((c >> 8) & 255) + ((c >> 15) & 510) + (c >>> 24)) >> 2;
   }
   for (let src = byteStart - data.byteOffset + i * 3; i < n; i++, src += 3)
     out[i] = (data[src] + 2 * data[src + 1] + data[src + 2]) >> 2;
@@ -742,37 +744,43 @@ const ratio = (a: number, b: number, c: number, d: number, e: number) => {
     ? total / 7
     : 0;
 };
-// Consecutive `color` bits from (x,y) inclusive stepping (dx,dy); stops on mismatch, border,
-// or once the count passes `cap` (bit-walk semantics: at most floor(cap)+1 bits count).
-// Horizontal runs consume whole bitmap words through clz32; vertical runs must step per bit.
-const run = (
+// Consecutive `color` bits from (x,y) inclusive stepping vertically by `dy` (+1/-1).
+const runV = (
   layer: ScannerLayer,
   x: number,
   y: number,
-  dx: number,
   dy: number,
   color: number,
   cap: number
 ): number => {
+  if (x < 0 || x >= layer.width) return 0;
+  const bitmap = layer.bitmap;
+  const words = layer.words;
+  const height = layer.height;
+  const mask = 1 << (x & 31);
+  const want = color ? mask : 0;
+  let pos = y * words + (x >>> 5);
+  const step = dy > 0 ? words : -words;
   let n = 0;
-  if (dy) {
-    if (x < 0 || x >= layer.width) return 0;
-    // The column's word offset and mask are fixed; only the row bound moves per step.
-    const bitmap = layer.bitmap;
-    const words = layer.words;
-    const height = layer.height;
-    const mask = 1 << (x & 31);
-    const want = color ? mask : 0;
-    let pos = y * words + (x >>> 5);
-    while (y >= 0 && y < height && (bitmap[pos] & mask) === want && n <= cap) {
-      n++;
-      y += dy;
-      pos += dy * words;
-    }
-    return n;
+  while (y >= 0 && y < height && (bitmap[pos] & mask) === want && n <= cap) {
+    n++;
+    y += dy;
+    pos += step;
   }
+  return n;
+};
+// Consecutive `color` bits from (x,y) inclusive stepping horizontally by `dx` (+1/-1) via clz32.
+const runH = (
+  layer: ScannerLayer,
+  x: number,
+  y: number,
+  dx: number,
+  color: number,
+  cap: number
+): number => {
   if (y < 0 || y >= layer.height) return 0;
   const row = y * layer.words;
+  let n = 0;
   while (x >= 0 && x < layer.width && n <= cap) {
     const shift = x & 31;
     // 1-bits of `stops` mark where the run ends; windowed toward the walk direction so
@@ -802,24 +810,39 @@ const cross = (
 ): number => {
   const center = +!inverted;
   const side = +inverted;
-  let back = run(layer, cx, cy, -dx, -dy, center, Infinity);
-  const forward = run(layer, cx + dx, cy + dy, dx, dy, center, Infinity);
+  // ratio() requires 14*r2 < 9*(r0+r1+r2+r3+r4), i.e. 5*r2 < 9*(r0+r1+r3+r4) <= 36*(floor(maxMs)+1).
+  const maxR2 = Math.ceil((36 * (Math.floor(maxMs) + 1)) / 5);
+  let back = dy
+    ? runV(layer, cx, cy, -1, center, maxR2 - 1)
+    : runH(layer, cx, cy, -1, center, maxR2 - 1);
+  if (back >= maxR2) return -1;
+  const forward = dy
+    ? runV(layer, cx, cy + 1, 1, center, maxR2 - back - 1)
+    : runH(layer, cx + 1, cy, 1, center, maxR2 - back - 1);
   const r2 = back + forward;
   // ratio() needs a center run over 1.5 modules and every other run under that, so a center
   // shorter than two bits or no longer than a neighbor fails before the remaining runs.
-  if (r2 < 2) return -1;
-  const r1 = run(layer, cx - dx * back, cy - dy * back, -dx, -dy, side, maxMs);
+  if (r2 < 2 || r2 >= maxR2) return -1;
+  const r1 = dy
+    ? runV(layer, cx, cy - back, -1, side, maxMs)
+    : runH(layer, cx - back, cy, -1, side, maxMs);
   if (r1 >= r2) return -1;
   back += r1;
-  const r0 = run(layer, cx - dx * back, cy - dy * back, -dx, -dy, center, maxMs);
+  const r0 = dy
+    ? runV(layer, cx, cy - back, -1, center, maxMs)
+    : runH(layer, cx - back, cy, -1, center, maxMs);
   if (r0 >= r2) return -1;
   back += r0;
   const start = (dx ? cx : cy) - back;
   let ahead = 1 + forward;
-  const r3 = run(layer, cx + dx * ahead, cy + dy * ahead, dx, dy, side, maxMs);
+  const r3 = dy
+    ? runV(layer, cx, cy + ahead, 1, side, maxMs)
+    : runH(layer, cx + ahead, cy, 1, side, maxMs);
   if (r3 >= r2) return -1;
   ahead += r3;
-  const r4 = run(layer, cx + dx * ahead, cy + dy * ahead, dx, dy, center, maxMs);
+  const r4 = dy
+    ? runV(layer, cx, cy + ahead, 1, center, maxMs)
+    : runH(layer, cx + ahead, cy, 1, center, maxMs);
   if (!ratio(r0, r1, r2, r3, r4)) return -1;
   return measure ? (r0 + r1 + r2 + r3 + r4) / 7 : start + 1 + r0 + r1 + r2 / 2;
 };
@@ -980,44 +1003,142 @@ const siftDown = (layer: ScannerLayer, end: number) => {
     index = child;
   }
 };
-// Evaluate a low-degree-first GF(256) polynomial slice with Horner's method.
-const evalLow = (poly: Uint8Array, offset: number, length: number, x: number): number => {
+// Evaluate a low-degree-first GF(256) polynomial slice at EXP[lx] with Horner's method.
+const evalLow = (poly: Uint8Array, offset: number, length: number, lx: number): number => {
   let value = 0;
-  for (let i = length - 1; i >= 0; i--) value = mul(value, x) ^ poly[offset + i];
+  for (let i = length - 1; i >= 0; i--)
+    value = (value ? EXP[LOG[value] + lx] : 0) ^ poly[offset + i];
   return value;
+};
+const FORMAT_BITS: Uint16Array = /* @__PURE__ */ (() => {
+  const out = new Uint16Array(32);
+  for (let ecc = 0; ecc < 4; ecc++)
+    for (let mask = 0; mask < 8; mask++) out[(ecc << 3) | mask] = formatBits(ECC_LEVELS[ecc], mask);
+  return out;
+})();
+// Sum two packed 4-pixel words into two rounded 16-bit 2x2 box-filter lanes.
+const box2 = (a: number, b: number) =>
+  (a & 0x00ff00ff) +
+  (b & 0x00ff00ff) +
+  ((a >>> 8) & 0x00ff00ff) +
+  ((b >>> 8) & 0x00ff00ff) +
+  0x00020002;
+// Compare eight pixels in two little-endian luma words against `lanes` = ((cut+256)<<16)|(cut+256)
+// and pack the resulting eight dark bits into one byte.
+const pack8 = (lanes: number, w0: number, w1: number) => {
+  const m =
+    ((lanes - (w0 & 0x00ff00ff)) & 0x01000100) |
+    (((lanes - ((w0 >>> 8) & 0x00ff00ff)) & 0x01000100) << 1) |
+    (((lanes - (w1 & 0x00ff00ff)) & 0x01000100) << 4) |
+    (((lanes - ((w1 >>> 8) & 0x00ff00ff)) & 0x01000100) << 5);
+  return ((m >>> 8) & 0x33) | (m >>> 22);
+};
+// Validate a horizontal 1:1:3:1:1 candidate via vertical+horizontal cross-checks and merge into layer.
+const addFinder = (
+  layer: ScannerLayer,
+  yBounds: Float64Array,
+  r2: number,
+  r3: number,
+  r4: number,
+  ms: number,
+  x: number,
+  y: number,
+  inverted: boolean
+): Float64Array => {
+  const cx = Math.round(x - r4 - r3 - r2 / 2);
+  const limit = ms * 3;
+  const cy = cross(layer, cx, y, 0, 1, limit, inverted);
+  if (cy < 0) return yBounds;
+  const refinedX = cross(layer, cx, Math.round(cy), 1, 0, limit, inverted);
+  if (refinedX < 0) return yBounds;
+  let patterns = layer.patterns;
+  const polarity = +inverted;
+  const tol = 2 * ms;
+  const loY = cy - tol;
+  const hiY = cy + tol;
+  const patternCount = layer.patternCount;
+  const fullBlocks = patternCount >> 5;
+  // 32-pattern Y bounding boxes skip distant earlier rows while preserving exact scan order.
+  for (let b = 0; b <= fullBlocks; b++) {
+    const end = b < fullBlocks ? (b + 1) << 5 : patternCount;
+    if (b < fullBlocks && (yBounds[b * 2 + 1] <= loY || yBounds[b * 2] >= hiY)) continue;
+    for (let i = b << 5; i < end; i++) {
+      const pos = i * 4;
+      if (
+        (layer.inverted[i] & 1) !== polarity ||
+        // Merge observations within two modules of the same finder center.
+        Math.abs(patterns[pos] - refinedX) >= tol ||
+        Math.abs(patterns[pos + 1] - cy) >= tol
+      )
+        continue;
+      const oldCount = patterns[pos + 3];
+      const count = oldCount + 1;
+      const ny = (patterns[pos + 1] * oldCount + cy) / count;
+      patterns[pos] = (patterns[pos] * oldCount + refinedX) / count;
+      patterns[pos + 1] = ny;
+      patterns[pos + 2] = (patterns[pos + 2] * oldCount + ms) / count;
+      patterns[pos + 3] = count;
+      const yb = b * 2;
+      if (ny < yBounds[yb]) yBounds[yb] = ny;
+      if (ny > yBounds[yb + 1]) yBounds[yb + 1] = ny;
+      return yBounds;
+    }
+  }
+  const index = layer.patternCount++;
+  const pos = index * 4;
+  if (pos + 3 >= patterns.length) patterns = growFinders(layer);
+  patterns[pos] = refinedX;
+  patterns[pos + 1] = cy;
+  patterns[pos + 2] = ms;
+  patterns[pos + 3] = 1;
+  layer.inverted[index] = polarity;
+  const yb = (index >> 5) * 2;
+  if (yb + 1 >= yBounds.length) {
+    const grown = new Float64Array(yBounds.length * 2);
+    grown.set(yBounds);
+    yBounds = grown;
+  }
+  if ((index & 31) === 0) {
+    yBounds[yb] = cy;
+    yBounds[yb + 1] = cy;
+  } else {
+    if (cy < yBounds[yb]) yBounds[yb] = cy;
+    if (cy > yBounds[yb + 1]) yBounds[yb + 1] = cy;
+  }
+  return yBounds;
 };
 // Row-ranged stages let the async scanner yield between bounded chunks without duplicating loops.
 const scanRows = {
   // Downsample two source rows into one pyramid row with a 2x2 box filter.
-  resize(
-    src: Uint8Array,
-    dst: Uint8Array,
-    width: number,
-    dstWidth: number,
-    from: number,
-    to: number
-  ) {
-    // Whole words when rows keep word alignment: one word from each source row holds four
-    // pixels, summed in two 16-bit lanes to produce two output pixels.
-    if (isLE && (width & 3) === 0 && (dstWidth & 1) === 0 && (src.byteOffset & 3) === 0) {
-      const words = new Int32Array(src.buffer, src.byteOffset, (width * (to << 1)) >> 2);
+  resize(srcLayer: ScannerLayer, dstLayer: ScannerLayer, from: number, to: number) {
+    const src = srcLayer.luma;
+    const dst = dstLayer.luma;
+    const width = srcLayer.width;
+    const dstWidth = dstLayer.width;
+    const words = srcLayer.lumaWords;
+    const dstWords = dstLayer.lumaWords;
+    // Whole words when rows keep word alignment: two word pairs yield four packed output bytes.
+    if (
+      words !== undefined &&
+      dstWords !== undefined &&
+      (width & 3) === 0 &&
+      (dstWidth & 3) === 0
+    ) {
       const wordsPerRow = width >> 2;
-      const pairs = dstWidth >> 1;
+      const dstWordsPerRow = dstWidth >> 2;
       for (let y = from; y < to; y++) {
-        const w0 = (y << 1) * wordsPerRow;
-        const w1 = w0 + wordsPerRow;
-        let dstPos = y * dstWidth;
-        for (let k = 0; k < pairs; k++) {
-          const a = words[w0 + k];
-          const b = words[w1 + k];
-          const sum =
-            (a & 0x00ff00ff) +
-            (b & 0x00ff00ff) +
-            ((a >>> 8) & 0x00ff00ff) +
-            ((b >>> 8) & 0x00ff00ff);
-          dst[dstPos] = ((sum & 0xffff) + 2) >> 2;
-          dst[dstPos + 1] = ((sum >>> 16) + 2) >> 2;
-          dstPos += 2;
+        let w0 = (y << 1) * wordsPerRow;
+        let w1 = w0 + wordsPerRow;
+        let d = y * dstWordsPerRow;
+        const dEnd = d + dstWordsPerRow;
+        for (; d < dEnd; d++, w0 += 2, w1 += 2) {
+          const s0 = box2(words[w0], words[w1]);
+          const s1 = box2(words[w0 + 1], words[w1 + 1]);
+          dstWords[d] =
+            ((s0 >> 2) & 0xff) |
+            ((s0 >> 10) & 0xff00) |
+            (((s1 >> 2) & 0xff) << 16) |
+            (((s1 >> 10) & 0xff00) << 16);
         }
       }
       return;
@@ -1036,20 +1157,28 @@ const scanRows = {
   blocks(layer: ScannerLayer, from: number, to: number) {
     const brightness = layer.luma;
     const block = 8;
+    const width = layer.width;
     const bWidth = layer.blockWidth;
     const maxY = layer.height - block;
-    const maxX = layer.width - block;
+    const maxX = width - block;
     const blocks = layer.blocks;
+    const lumaWords =
+      (width & 3) === 0 && width >= block && layer.height >= block ? layer.lumaWords : undefined;
+    const wStride = width >> 2;
     for (let y = from; y < to; y++) {
       const yPos = cap(y * block, 0, maxY);
+      const rowBase = yPos * width;
       for (let x = 0; x < bWidth; x++) {
         const xPos = cap(x * block, 0, maxX);
         let sum = 0;
         let min = 0xff;
         let max = 0;
-        let pos = yPos * layer.width + xPos;
-        // Eight pixels per block row, unrolled by hand; `block` is fixed at 8.
-        for (let yy = 0; yy < block; yy++) {
+        const base = rowBase + xPos;
+        const swar = lumaWords !== undefined && (base & 3) === 0;
+        let pos = base;
+        // Eight pixels per block row, unrolled by hand; after row 0, high-contrast blocks switch
+        // to word-wise summing and flat blocks skip identical rows a word at a time.
+        for (let yy = 0; yy < block; yy++, pos += width) {
           const p0 = brightness[pos];
           const p1 = brightness[pos + 1];
           const p2 = brightness[pos + 2];
@@ -1075,22 +1204,48 @@ const scanRows = {
           if (p5 > max) max = p5;
           if (p6 > max) max = p6;
           if (p7 > max) max = p7;
-          pos += layer.width;
+          if (yy === 0 && swar) {
+            if (max - min > 24) {
+              let wp = (base >> 2) + wStride;
+              let laneSum = 0;
+              for (let k = 1; k < block; k++, wp += wStride) {
+                const w0 = lumaWords[wp];
+                const w1 = lumaWords[wp + 1];
+                laneSum +=
+                  (w0 & 0x00ff00ff) +
+                  ((w0 >>> 8) & 0x00ff00ff) +
+                  (w1 & 0x00ff00ff) +
+                  ((w1 >>> 8) & 0x00ff00ff);
+              }
+              sum += (laneSum & 0xffff) + (laneSum >>> 16);
+              break;
+            }
+            if (min === max) {
+              const first = lumaWords[base >> 2];
+              let k = 1;
+              for (let wp = (base >> 2) + wStride; k < block; k++, wp += wStride)
+                if (lumaWords[wp] !== first || lumaWords[wp + 1] !== first) break;
+              sum += (k - 1) * (p0 << 3);
+              if (k === block) break;
+              yy = k - 1;
+              pos = base + (k - 1) * width;
+            }
+          }
         }
-        let average = Math.floor(sum / block ** 2);
+        let average = sum >> 6;
         // Low-contrast blocks use the darkest sample to avoid erasing faint modules.
         if (max - min <= 24) {
-          average = min / 2;
+          average = min >> 1;
           if (y > 0 && x > 0) {
             const top = blocks[(y - 1) * bWidth + x];
             const left = blocks[y * bWidth + x - 1];
             const topLeft = blocks[(y - 1) * bWidth + x - 1];
             // The top weight is paired with the restored 5x5 smoother.
-            const previous = (2 * top + left + topLeft) / 4;
-            if (min < previous) average = previous;
+            const prev4 = 2 * top + left + topLeft;
+            if (min << 2 < prev4) average = prev4 >> 2;
           }
         }
-        blocks[bWidth * y + x] = average >>> 0;
+        blocks[bWidth * y + x] = average;
       }
     }
   },
@@ -1098,13 +1253,20 @@ const scanRows = {
   bitmap(layer: ScannerLayer, from: number, to: number) {
     const brightness = layer.luma;
     const block = 8;
+    const width = layer.width;
+    const words = layer.words;
+    const bitmap = layer.bitmap;
     const bWidth = layer.blockWidth;
     const bHeight = layer.blockHeight;
     const maxY = layer.height - block;
-    const maxX = layer.width - block;
+    const maxX = width - block;
     const blocks = layer.blocks;
+    const cuts = layer.cuts;
     // Four pixels per word when rows keep word alignment.
-    const lumaWords = (layer.width & 3) === 0 ? layer.lumaWords : undefined;
+    const lumaWords = (width & 3) === 0 ? layer.lumaWords : undefined;
+    const canPack32 = lumaWords !== undefined && bWidth >= 5 && bHeight >= 5;
+    const fullBlocks = canPack32 ? (width >> 5) << 2 : 0;
+    const wStride = width >> 2;
     for (let y = from; y < to; y++) {
       const yPos = cap(y * block, 0, maxY);
       // The historical 5x5 smoother improves perspective coverage. Its window is clamped
@@ -1112,6 +1274,7 @@ const scanRows = {
       // each step drops the column sum leaving the window and adds the one entering it.
       const top = cap(y, 2, bHeight - 3);
       const row = bWidth * (top - 2);
+      const cutRow = y * bWidth;
       let c0 = blocks[row] + blocks[row + bWidth] + blocks[row + 2 * bWidth];
       c0 += blocks[row + 3 * bWidth] + blocks[row + 4 * bWidth];
       let c1 = blocks[row + 1] + blocks[row + 1 + bWidth] + blocks[row + 1 + 2 * bWidth];
@@ -1123,8 +1286,8 @@ const scanRows = {
       let c4 = blocks[row + 4] + blocks[row + 4 + bWidth] + blocks[row + 4 + 2 * bWidth];
       c4 += blocks[row + 4 + 3 * bWidth] + blocks[row + 4 + 4 * bWidth];
       let sum = c0 + c1 + c2 + c3 + c4;
+      let validEnd = bWidth;
       for (let x = 0; x < bWidth; x++) {
-        const xPos = cap(x * block, 0, maxX);
         if (x > 2 && x <= bWidth - 3) {
           const col = row + x + 2;
           c0 = c1;
@@ -1135,57 +1298,62 @@ const scanRows = {
           c4 += blocks[col + 3 * bWidth] + blocks[col + 4 * bWidth];
           sum = c0 + c1 + c2 + c3 + c4;
         }
-        const average = sum / 25;
-        const cut = Math.floor(average);
-        layer.cuts[y * bWidth + x] = cut;
-        let pos = yPos * layer.width + xPos;
+        if (canPack32) cuts[cutRow + x] = (sum / 25) | 0;
+        else {
+          cuts[cutRow + x] = Math.floor(sum / 25);
+          if (!(sum === sum) && x < validEnd) validEnd = x;
+        }
+      }
+      // Four full 8x8 blocks fill one 32-bit bitmap word per row with direct stores (no RMW).
+      for (let bx = 0; bx < fullBlocks; bx += 4) {
+        const l0 = (cuts[cutRow + bx] + 256) * 0x10001;
+        const l1 = (cuts[cutRow + bx + 1] + 256) * 0x10001;
+        const l2 = (cuts[cutRow + bx + 2] + 256) * 0x10001;
+        const l3 = (cuts[cutRow + bx + 3] + 256) * 0x10001;
+        let lp = yPos * wStride + (bx << 1);
+        let wp = yPos * words + (bx >> 2);
+        for (let yy = 0; yy < block; yy++, lp += wStride, wp += words) {
+          bitmap[wp] =
+            pack8(l0, lumaWords![lp], lumaWords![lp + 1]) |
+            (pack8(l1, lumaWords![lp + 2], lumaWords![lp + 3]) << 8) |
+            (pack8(l2, lumaWords![lp + 4], lumaWords![lp + 5]) << 16) |
+            (pack8(l3, lumaWords![lp + 6], lumaWords![lp + 7]) << 24);
+        }
+      }
+      for (let x = fullBlocks; x < bWidth; x++) {
+        const xPos = cap(x * block, 0, maxX);
+        const cut = x < validEnd ? cuts[cutRow + x] : NaN;
+        let pos = yPos * width + xPos;
         const shift = xPos & 31;
-        let word = yPos * layer.words + (xPos >>> 5);
+        let word = yPos * words + (xPos >>> 5);
         const lowMask = 0xff << shift;
-        // A word-aligned row compares four pixels per word in two 16-bit lanes:
-        // (cut + 256) - v sets lane bit 8 exactly when v <= cut, and no lane borrows
-        // because every difference stays positive.
         const swar = lumaWords !== undefined && (pos & 3) === 0 && cut >= 0;
-        const lanes = ((cut + 256) << 16) | (cut + 256);
+        const lanes = (cut + 256) * 0x10001;
         for (let yy = 0; yy < block; yy++) {
           let value = 0;
           if (swar) {
-            const w0 = lumaWords[pos >> 2];
-            const w1 = lumaWords[(pos >> 2) + 1];
-            const a = lanes - (w0 & 0x00ff00ff);
-            const b = lanes - ((w0 >>> 8) & 0x00ff00ff);
-            const c = lanes - (w1 & 0x00ff00ff);
-            const d = lanes - ((w1 >>> 8) & 0x00ff00ff);
-            value =
-              ((a >>> 8) & 1) |
-              ((b >>> 7) & 2) |
-              ((a >>> 22) & 4) |
-              ((b >>> 21) & 8) |
-              ((c >>> 4) & 16) |
-              ((d >>> 3) & 32) |
-              ((c >>> 18) & 64) |
-              ((d >>> 17) & 128);
+            const lp = pos >> 2;
+            value = pack8(lanes, lumaWords[lp], lumaWords[lp + 1]);
           } else {
-            for (let xx = 0; xx < block; xx++) value |= +(brightness[pos + xx] <= average) << xx;
+            for (let xx = 0; xx < block; xx++) value |= +(brightness[pos + xx] <= cut) << xx;
           }
-          layer.bitmap[word] = (layer.bitmap[word] & ~lowMask) | (value << shift);
+          bitmap[word] = (bitmap[word] & ~lowMask) | (value << shift);
           if (shift > 24) {
             const highMask = (1 << (shift - 24)) - 1;
-            layer.bitmap[word + 1] =
-              (layer.bitmap[word + 1] & ~highMask) | (value >>> (32 - shift));
+            bitmap[word + 1] = (bitmap[word + 1] & ~highMask) | (value >>> (32 - shift));
           }
-          pos += layer.width;
-          word += layer.words;
+          pos += width;
+          word += words;
         }
       }
     }
   },
   // Find and merge horizontally seeded finder crosses in every second row.
-  find(layer: ScannerLayer, from: number, to: number) {
+  find(layer: ScannerLayer, from: number, to: number, yBounds: Float64Array): Float64Array {
     // Rolling window over each row's run-length encoding (no per-row arrays):
     // check every 5-run window that starts, centers, and ends on a black run.
-    // Each run is measured straight off the packed row: the word's opposite-color bits
-    // are isolated with clz32 and whole words are consumed until a stop or the row's end.
+    // XORing each packed bitmap word with its 1-bit shift isolates every transition bit,
+    // which is popped with clz32 and `edges &= edges - 1`.
     const width = layer.width;
     const words = layer.words;
     const bitmap = layer.bitmap;
@@ -1196,76 +1364,54 @@ const scanRows = {
       let r3 = 0;
       let r4 = 0;
       let runs = 0;
-      let at = y * words;
-      let word = bitmap[at];
-      let shift = 0;
-      let previous = (word & 1) === 1;
-      for (let x = 0; x < width;) {
-        let length = 0;
-        for (;;) {
-          const stops = previous ? ~word : word;
-          const w = stops >> shift;
-          const span = Math.min(32 - shift, width - x);
-          const first = !w ? 32 : 31 - Math.clz32(w & -w);
-          const len = Math.min(first, span);
-          length += len;
-          x += len;
-          shift += len;
-          if (first < span || x >= width) break;
-          word = bitmap[++at];
-          shift = 0;
+      const rowStart = y * words;
+      let prevBit = bitmap[rowStart] & 1;
+      let black = prevBit === 1;
+      let curLen = 0;
+      let xBase = 0;
+      for (let wi = 0; wi < words; wi++, xBase += 32) {
+        const word = bitmap[rowStart + wi];
+        const limit = xBase + 32 <= width ? 32 : width - xBase;
+        let edges = word ^ ((word << 1) | prevBit);
+        if (limit < 32) edges &= (1 << limit) - 1;
+        let pos = 0;
+        while (edges) {
+          const tz = 31 - Math.clz32(edges & -edges);
+          const length = curLen + (tz - pos);
+          if (length > 0) {
+            r0 = r1;
+            r1 = r2;
+            r2 = r3;
+            r3 = r4;
+            r4 = length;
+            runs++;
+            if (runs >= 5 && r2 > r1 && r2 > r3 && r2 > r0 && r2 > r4) {
+              const ms = ratio(r0, r1, r2, r3, r4);
+              if (ms) yBounds = addFinder(layer, yBounds, r2, r3, r4, ms, xBase + tz, y, !black);
+            }
+            black = !black;
+          }
+          curLen = 0;
+          pos = tz;
+          edges &= edges - 1;
         }
+        curLen += limit - pos;
+        prevBit = (word >>> (limit - 1)) & 1;
+      }
+      if (curLen > 0) {
         r0 = r1;
         r1 = r2;
         r2 = r3;
         r3 = r4;
-        r4 = length;
+        r4 = curLen;
         runs++;
-        const black = previous;
-        previous = !previous;
-        candidate: {
-          // A center run exceeds 1.5 modules and its neighbors fall short of 1.5, so a
-          // center no longer than a neighbor never passes ratio().
-          if ((runs | 0) < 5 || r2 <= r1 || r2 <= r3) break candidate;
-          const inverted = !black;
+        if (runs >= 5 && r2 > r1 && r2 > r3 && r2 > r0 && r2 > r4) {
           const ms = ratio(r0, r1, r2, r3, r4);
-          if (!ms) break candidate;
-          const start = (x | 0) - r0 - r1 - r2 - r3 - r4;
-          const cx = Math.round(start + r0 + r1 + r2 / 2);
-          const limit = ms * 3;
-          const cy = cross(layer, cx, y | 0, 0, 1, limit, inverted);
-          if (cy < 0) break candidate;
-          const refinedX = cross(layer, cx, Math.round(cy), 1, 0, limit, inverted);
-          if (refinedX < 0) break candidate;
-          let patterns = layer.patterns;
-          const polarity = +inverted;
-          for (let i = 0; i < layer.patternCount; i++) {
-            const pos = i * 4;
-            if (
-              (layer.inverted[i] & 1) !== polarity ||
-              // Merge observations within two modules of the same finder center.
-              Math.abs(patterns[pos] - refinedX) >= 2 * ms ||
-              Math.abs(patterns[pos + 1] - cy) >= 2 * ms
-            )
-              continue;
-            const count = patterns[pos + 3] + 1;
-            patterns[pos] = (patterns[pos] * patterns[pos + 3] + refinedX) / count;
-            patterns[pos + 1] = (patterns[pos + 1] * patterns[pos + 3] + cy) / count;
-            patterns[pos + 2] = (patterns[pos + 2] * patterns[pos + 3] + ms) / count;
-            patterns[pos + 3] = count;
-            break candidate;
-          }
-          const index = layer.patternCount++;
-          const pos = index * 4;
-          if (pos + 3 >= patterns.length) patterns = growFinders(layer);
-          patterns[pos] = refinedX;
-          patterns[pos + 1] = cy;
-          patterns[pos + 2] = ms;
-          patterns[pos + 3] = 1;
-          layer.inverted[index] = polarity;
+          if (ms) yBounds = addFinder(layer, yBounds, r2, r3, r4, ms, width, y, !black);
         }
       }
     }
+    return yBounds;
   },
 };
 // Legal QR sides are 17 + 4 * version. Non-finite estimates coerce to zero and fail the
@@ -1325,6 +1471,8 @@ export class _QRScanner {
   private readonly tmp32 = new Uint32Array(4 * 16 * 3 + 16);
   private readonly tmp64 = new Float64Array(7 * 7 * 2 + (7 * 7 - 3) * 4);
   private readonly remainder = new Int32Array(8);
+  private yBounds: Float64Array = new Float64Array(64);
+  private touched = 0;
   private readonly payload = Payload.create();
   private readonly image: Luma;
   private readonly input: Image;
@@ -1580,14 +1728,21 @@ export class _QRScanner {
       // Object.values allocates; acceptable outside the frame loop. The two aliases are skipped
       // by identity: lumaWords views its layer's luma, and layer zero's luma is the scanner's.
       for (const v of Object.values(this)) if (ArrayBuffer.isView(v)) (v as Uint8Array).fill(0);
-      for (const layer of this.layers as ScannerLayer[]) {
-        for (const v of Object.values(layer))
-          if (
-            ArrayBuffer.isView(v) &&
-            v !== layer.lumaWords &&
-            (v !== layer.luma || v !== this.luma)
-          )
-            (v as Uint8Array).fill(0);
+      const touched = this.touched;
+      const resized = (touched & 16) !== 0;
+      for (let i = 0; i < this.layers.length; i++) {
+        const layer = this.layers[i] as ScannerLayer;
+        if (touched & (1 << i)) {
+          for (const v of Object.values(layer))
+            if (
+              ArrayBuffer.isView(v) &&
+              v !== layer.lumaWords &&
+              (v !== layer.luma || (i > 0 && resized))
+            )
+              (v as Uint8Array).fill(0);
+        } else if (i > 0 && resized) {
+          layer.luma.fill(0);
+        }
         layer.blockHeight = 0;
         layer.blockWidth = 0;
         layer.height = 0;
@@ -1601,6 +1756,7 @@ export class _QRScanner {
         layer.found = false;
         layer.setsReady = false;
       }
+      this.touched = 0;
       this.width = 0;
       this.image.width = 0;
       this.height = 0;
@@ -1633,14 +1789,16 @@ export class _QRScanner {
 
   // Project a module center, then classify its source pixel against the owning threshold block.
   private read(s: Plane, map: Float64Array, mx: number, my: number): number {
-    const point = mapPoint(map, mx, my);
-    // Module coordinates describe cell centers; floor maps projected boundary
-    // values to the containing source pixel instead of crossing into its neighbor.
-    const px = Math.floor(point.x);
-    const py = Math.floor(point.y);
-    if (px < 0 || py < 0 || px >= s.W || py >= s.H) return 0;
-    const dark = s.d[py * s.W + px] <= s.cut[(py >> s.sh) * s.bw + (px >> s.sh)];
-    return dark !== this.invertedProjection ? 1 : 0;
+    const den = map[6] * mx + map[7] * my + map[8];
+    const fx = (map[0] * mx + map[1] * my + map[2]) / den;
+    const fy = (map[3] * mx + map[4] * my + map[5]) / den;
+    if (!(fx >= 0 && fy >= 0 && fx < s.W && fy < s.H)) return 0;
+    const px = fx | 0;
+    const py = fy | 0;
+    return (
+      (s.d[py * s.W + px] <= s.cut[(py >> s.sh) * s.bw + (px >> s.sh)] ? 1 : 0) ^
+      (this.invertedProjection ? 1 : 0)
+    );
   }
 
   // Recover the fourth corner of a projective finder square from its three local pitches.
@@ -1677,33 +1835,43 @@ export class _QRScanner {
     mul: number,
     tie: boolean
   ): boolean {
+    // 5x5 alignment pattern template packed row-major: 11111 10001 10101 10001 11111.
+    const score = (dx: number, dy: number, cap: number): number => {
+      let errors = 0;
+      let idx = 0;
+      for (let y = -2; y <= 2; y++)
+        for (let x = -2; x <= 2; x++, idx++)
+          if (
+            this.read(s, map, scale + (bx + dx + x) / side, scale + (by + dy + y) / side) !==
+              ((0x1f8d63f >>> idx) & 1) &&
+            ++errors >= cap
+          )
+            return errors;
+      return errors;
+    };
     let bestX = 0;
     let bestY = 0;
-    let bestErrors = tie ? Infinity : 5 + 1;
-    for (let sy = -3; sy <= 3; sy++)
-      for (let sx = -3; sx <= 3; sx++) {
-        const dx = sx * mul;
-        const dy = sy * mul;
-        const cap = bestErrors + +tie;
-        // Count capped 5x5 alignment-template mismatches at this mapped module offset.
-        let errors = 0;
-        for (let y = -2; y <= 2 && errors < cap; y++)
-          for (let x = -2; x <= 2; x++) {
-            const dark = !!this.read(
-              s,
-              map,
-              scale + (bx + dx + x) / side,
-              scale + (by + dy + y) / side
-            );
-            const edge = Math.abs(x) === 2 || Math.abs(y) === 2;
-            if (dark !== (edge || (x === 0 && y === 0)) && ++errors >= cap) break;
-          }
-        if (errors > bestErrors || (!tie && errors === bestErrors)) continue;
-        if (errors === bestErrors && dx * dx + dy * dy >= bestX * bestX + bestY * bestY) continue;
-        bestX = dx;
-        bestY = dy;
-        bestErrors = errors;
-      }
+    let bestErrors = 6;
+    // With tie-breaking toward zero offset, (0,0) has unique distance 0: test it first so
+    // an exact match skips the lattice and any near match tightens the cap for the rest.
+    if (tie) {
+      const e0 = score(0, 0, 6);
+      if (e0 < 6) bestErrors = e0;
+    }
+    if (bestErrors > 0)
+      for (let sy = -3; sy <= 3; sy++)
+        for (let sx = -3; sx <= 3; sx++) {
+          if (tie && !sx && !sy) continue;
+          const dx = sx * mul;
+          const dy = sy * mul;
+          const cap = bestErrors + +(tie && (bestX !== 0 || bestY !== 0) && bestErrors < 6);
+          const errors = score(dx, dy, cap);
+          if (errors > bestErrors || (!tie && errors === bestErrors)) continue;
+          if (errors === bestErrors && dx * dx + dy * dy >= bestX * bestX + bestY * bestY) continue;
+          bestX = dx;
+          bestY = dy;
+          bestErrors = errors;
+        }
     if (bestErrors > 5) return false;
     const p = mapPoint(map, scale + (bx + bestX) / side, scale + (by + bestY) / side);
     this.alignPoint.x = p.x;
@@ -2053,18 +2221,18 @@ export class _QRScanner {
     for (let y = yLo; y <= yHi; y++) {
       // A dark run continuing from before the window is not a start; skip past it first.
       let x = xLo;
-      if (bit(layer, x - 1, y) === dark) x += run(layer, x, y, 1, 0, dark, Infinity);
+      if (bit(layer, x - 1, y) === dark) x += runH(layer, x, y, 1, dark, Infinity);
       while (x <= xHi) {
-        x += run(layer, x, y, 1, 0, 1 - dark, Infinity);
+        x += runH(layer, x, y, 1, 1 - dark, Infinity);
         if (x > xHi) break;
         // Cap xHi + 1 - x truncates like the historical end <= xHi + 1 scan bound.
-        const w = run(layer, x, y, 1, 0, dark, xHi + 1 - x);
+        const w = runH(layer, x, y, 1, dark, xHi + 1 - x);
         const cx = x + w / 2;
         const cxi = Math.round(cx);
         x += w + 1; // rejected runs contain no starts; the pixel after a full run is light
         if (w < 0.4 * ms || w > 2.5 * ms) continue;
-        const up = run(layer, cxi, y - 1, 0, -1, dark, capV);
-        const down = run(layer, cxi, y + 1, 0, 1, dark, capV);
+        const up = runV(layer, cxi, y - 1, -1, dark, capV);
+        const down = runV(layer, cxi, y + 1, 1, dark, capV);
         const h = up + down + 1;
         if (h < 0.4 * ms || h > 2.5 * ms) continue;
         const cy = y - up + h / 2;
@@ -2216,35 +2384,28 @@ export class _QRScanner {
         f2 |= b2 << i;
       }
       // Last in-radius (ecc,mask) wins per copy, matching the original overwrite scan.
-      let aEcc = -1;
-      let bEcc = -1;
-      let aMask = 0;
-      let bMask = 0;
+      let aFormat = -1;
+      let bFormat = -1;
       let aDistance = 0;
       let bDistance = 0;
-      for (let ecc = 0; ecc < ECC_LEVELS.length; ecc++)
-        for (let mask = 0; mask < 8; mask++) {
-          const bits = formatBits(ECC_LEVELS[ecc], mask);
-          const d1 = popcnt(bits ^ f1);
-          const d2 = popcnt(bits ^ f2);
-          if (d1 <= 3) {
-            aEcc = ecc;
-            aMask = mask;
-            aDistance = d1;
-          }
-          if (d2 <= 3) {
-            bEcc = ecc;
-            bMask = mask;
-            bDistance = d2;
-          }
+      for (let i = 0; i < 32; i++) {
+        const bits = FORMAT_BITS[i];
+        const d1 = popcnt(bits ^ f1);
+        const d2 = popcnt(bits ^ f2);
+        if (d1 <= 3) {
+          aFormat = i;
+          aDistance = d1;
         }
-      const same = aEcc === bEcc && aMask === bMask;
+        if (d2 <= 3) {
+          bFormat = i;
+          bDistance = d2;
+        }
+      }
+      const same = aFormat === bFormat;
       // Store copy B first when it is the only candidate or strictly closer.
-      const firstB = bEcc >= 0 && (aEcc < 0 || (!same && bDistance < aDistance));
-      const aFormat = aEcc < 0 ? -1 : (aEcc << 3) | aMask;
-      const bFormat = bEcc < 0 ? -1 : (bEcc << 3) | bMask;
+      const firstB = bFormat >= 0 && (aFormat < 0 || (!same && bDistance < aDistance));
       const first = firstB ? bFormat : aFormat;
-      const second = firstB ? aFormat : bEcc >= 0 && !same ? bFormat : -1;
+      const second = firstB ? aFormat : bFormat >= 0 && !same ? bFormat : -1;
       for (let formatValue = first; formatValue >= 0;) {
         format: {
           const eccIndex = formatValue >> 3;
@@ -2293,7 +2454,6 @@ export class _QRScanner {
             }
           const bytes = this.codewords;
           const total = BYTES[ver - 1];
-          const limit = 8 * total;
           const grid = this.grid;
           let bit = 0;
           let acc = 0;
@@ -2309,23 +2469,29 @@ export class _QRScanner {
               mask1 |= ((maskBits(xOffset - 1, i) >> mask) & 1) << i;
             }
             let ym = y % 12;
+            // Remainder bits are strictly fewer than 8 in every QR version, so (bit & 7) === 7
+            // fires only on complete codewords.
             for (;;) {
-              const row = y * size;
-              for (let j = 0; j < 2; j++) {
-                const x = xOffset - j;
-                if (fun[row + x]) continue;
-                // Codewords fill in walk order, so each byte lands whole after its eighth bit.
-                if (bit < limit) {
-                  acc = (acc << 1) | (grid[row + x] ^ (((j ? mask1 : mask0) >> ym) & 1));
-                  if ((bit & 7) === 7) {
-                    bytes[bit >> 3] = acc;
-                    acc = 0;
-                  }
+              const p = y * size + xOffset;
+              if (!fun[p]) {
+                acc = (acc << 1) | (grid[p] ^ ((mask0 >> ym) & 1));
+                if ((bit & 7) === 7) {
+                  bytes[bit >> 3] = acc;
+                  acc = 0;
                 }
                 bit++;
               }
-              if (y + dir < 0 || y + dir >= size) break;
-              y += dir;
+              if (!fun[p - 1]) {
+                acc = (acc << 1) | (grid[p - 1] ^ ((mask1 >> ym) & 1));
+                if ((bit & 7) === 7) {
+                  bytes[bit >> 3] = acc;
+                  acc = 0;
+                }
+                bit++;
+              }
+              const ny = y + dir;
+              if (ny < 0 || ny >= size) break;
+              y = ny;
               ym += dir;
               if (ym < 0) ym = 11;
               else if (ym === 12) ym = 0;
@@ -2379,11 +2545,15 @@ export class _QRScanner {
               const stride = (words + 3) >> 2;
               const last = stride - 1;
               rem.fill(0, 0, stride);
-              for (let i = 0; i < length; i++) {
-                const base = (blockBytes[offset + i] ^ (rem[0] & 0xff)) * stride;
-                for (let j = 0; j < last; j++)
-                  rem[j] = ((rem[j] >>> 8) | (rem[j + 1] << 24)) ^ products[base + j];
-                rem[last] = (rem[last] >>> 8) ^ products[base + last];
+              for (let i = offset, end = offset + length; i < end; i++) {
+                let cur = rem[0];
+                const base = (blockBytes[i] ^ (cur & 0xff)) * stride;
+                for (let j = 0; j < last; j++) {
+                  const nxt = rem[j + 1];
+                  rem[j] = ((cur >>> 8) | (nxt << 24)) ^ products[base + j];
+                  cur = nxt;
+                }
+                rem[last] = (cur >>> 8) ^ products[base + last];
               }
               let dirty = 0;
               for (let j = 0; j < stride; j++) dirty |= rem[j];
@@ -2397,8 +2567,9 @@ export class _QRScanner {
               for (let k = 0; k < words; k++) fun[next + k] = (rem[k >> 2] >> ((k & 3) * 8)) & 0xff;
               for (let i = 0; i < words; i++) {
                 let value = 0;
-                for (let k = 0; k < words; k++) value = mul(value, EXP[i]) ^ fun[next + k];
-                fun[syndromes + i] = mul(value, EXP[255 - ((i * words) % 255)]);
+                for (let k = 0; k < words; k++)
+                  value = (value ? EXP[LOG[value] + i] : 0) ^ fun[next + k];
+                fun[syndromes + i] = value ? EXP[LOG[value] + 255 - ((i * words) % 255)] : 0;
               }
               fun.fill(0, sigma, sigma + words + 1);
               fun.fill(0, previous, previous + words + 1);
@@ -2417,15 +2588,15 @@ export class _QRScanner {
                   shift++;
                   continue;
                 }
-                const coefficient = mul(delta, inv(discrepancy));
+                const lc = LOG[mul(delta, inv(discrepancy))];
                 // The copy loops overwrite every exposed slot in [0, nextLength).
                 const nextLength = Math.max(sigmaLength, previousLength + shift);
-                for (let i = 0; i < nextLength; i++)
+                for (let i = 0; i < nextLength; i++) {
+                  const prev =
+                    i >= shift && i - shift < previousLength ? fun[previous + i - shift] : 0;
                   fun[next + i] =
-                    (i < sigmaLength ? fun[sigma + i] : 0) ^
-                    (i >= shift && i - shift < previousLength
-                      ? mul(coefficient, fun[previous + i - shift])
-                      : 0);
+                    (i < sigmaLength ? fun[sigma + i] : 0) ^ (prev ? EXP[lc + LOG[prev]] : 0);
+                }
                 if (2 * degree <= n) {
                   fun.copyWithin(previous, sigma, sigma + sigmaLength);
                   previousLength = sigmaLength;
@@ -2443,24 +2614,33 @@ export class _QRScanner {
               // simultaneously live evaluator and error-location arrays instead of retaining two.
               const omega = previous;
               fun.fill(0, omega, omega + words);
-              for (let i = 0; i < sigmaLength; i++)
-                for (let j = 0; i + j < words; j++)
-                  fun[omega + i + j] ^= mul(fun[sigma + i], fun[syndromes + j]);
+              for (let i = 0; i < sigmaLength; i++) {
+                const s = fun[sigma + i];
+                if (!s) continue;
+                const ls = LOG[s];
+                for (let j = 0; i + j < words; j++) {
+                  const t = fun[syndromes + j];
+                  if (t) fun[omega + i + j] ^= EXP[ls + LOG[t]];
+                }
+              }
               const locations = next;
               let locationCount = 0;
-              for (let i = 1; i < 256 && locationCount < errors; i++)
-                if (!evalLow(fun, sigma, sigmaLength, i)) fun[locations + locationCount++] = inv(i);
+              // Only roots whose inverse power lies in [0, length) map inside the block.
+              for (let p = 0; p < length && locationCount < errors; p++)
+                if (!evalLow(fun, sigma, sigmaLength, 255 - p))
+                  fun[locations + locationCount++] = EXP[p];
               if (locationCount !== errors) break correct;
               for (let i = 0; i < locationCount; i++) {
                 const location = fun[locations + i];
-                const blockPos = length - 1 - LOG[location];
-                if (blockPos < 0) break correct;
-                const inverse = inv(location);
+                const lp = LOG[location];
+                const blockPos = length - 1 - lp;
+                const li = 255 - lp;
                 let denominator = 1;
                 for (let j = 0; j < locationCount; j++)
-                  if (i !== j) denominator = mul(denominator, 1 ^ mul(fun[locations + j], inverse));
+                  if (i !== j)
+                    denominator = mul(denominator, 1 ^ EXP[LOG[fun[locations + j]] + li]);
                 blockBytes[offset + blockPos] ^= mul(
-                  evalLow(fun, omega, words, inverse),
+                  evalLow(fun, omega, words, li),
                   inv(denominator)
                 );
               }
@@ -2495,7 +2675,7 @@ export class _QRScanner {
   ): void {
     const { W, H, d, cut, sh, bw } = s;
     const grid = this.grid;
-    const inverted = this.invertedProjection;
+    const inv = this.invertedProjection ? 1 : 0;
     const m0 = map[0];
     const m1 = map[1];
     const m2 = map[2];
@@ -2512,17 +2692,19 @@ export class _QRScanner {
       const rx = m1 * my;
       const ry = m4 * my;
       const rd = m7 * my;
+      const row = y * size;
       for (let x = left; x < right; x++) {
         const mx = x + 0.5;
         const den = m6 * mx + rd + m8;
-        const px = Math.floor((m0 * mx + rx + m2) / den);
-        const py = Math.floor((m3 * mx + ry + m5) / den);
-        let value = 0;
-        if (px >= 0 && py >= 0 && px < W && py < H) {
-          const dark = d[py * W + px] <= cut[(py >> sh) * bw + (px >> sh)];
-          value = dark !== inverted ? 1 : 0;
+        const fx = (m0 * mx + rx + m2) / den;
+        const fy = (m3 * mx + ry + m5) / den;
+        if (fx >= 0 && fy >= 0 && fx < W && fy < H) {
+          const px = fx | 0;
+          const py = fy | 0;
+          grid[row + x] = (d[py * W + px] <= cut[(py >> sh) * bw + (px >> sh)] ? 1 : 0) ^ inv;
+        } else {
+          grid[row + x] = 0;
         }
-        grid[y * size + x] = value;
       }
     }
   }
@@ -2802,12 +2984,11 @@ export class _QRScanner {
       for (let i = 1; i < layers.length; i++) {
         const layer = layers[i];
         if (!layer.used) break;
-        const src = layers[i - 1].luma;
-        const dst = layer.luma;
-        const width = layers[i - 1].width;
+        this.touched |= 16;
+        const prev = layers[i - 1];
         const rows = cooperative ? 64 : layer.height;
         for (let y = 0; y < layer.height; y += rows) {
-          scanRows.resize(src, dst, width, layer.width, y, Math.min(layer.height, y + rows));
+          scanRows.resize(prev, layer, y, Math.min(layer.height, y + rows));
           if (cooperative && y + rows < layer.height) this.retryStart += yield;
         }
       }
@@ -2834,14 +3015,20 @@ export class _QRScanner {
          * avoids packed-color conversion in the dominant camera path.
          */
         if (!layer.found) {
+          this.touched |= 1 << i;
           const bHeight = layer.blockHeight;
           const blockRows = cooperative ? 16 : bHeight;
           for (let y = 0; y < bHeight; y += blockRows) {
             scanRows.blocks(layer, y, Math.min(bHeight, y + blockRows));
             if (cooperative && y + blockRows < bHeight) this.retryStart += yield;
           }
-          const matrix = layer.bitmap;
-          matrix.fill(0, 0, layer.words * layer.height);
+          if (
+            layer.lumaWords === undefined ||
+            (layer.width & 31) !== 0 ||
+            layer.blockWidth < 5 ||
+            bHeight < 5
+          )
+            layer.bitmap.fill(0, 0, layer.words * layer.height);
           for (let y = 0; y < bHeight; y += blockRows) {
             scanRows.bitmap(layer, y, Math.min(bHeight, y + blockRows));
             if (cooperative && y + blockRows < bHeight) this.retryStart += yield;
@@ -2854,7 +3041,12 @@ export class _QRScanner {
           // Scan every other row; cross-checking recovers the center on both axes.
           const finderRows = cooperative ? 32 : layer.height;
           for (let y = 0; y < layer.height; y += finderRows) {
-            scanRows.find(layer, y, Math.min(layer.height, y + finderRows));
+            this.yBounds = scanRows.find(
+              layer,
+              y,
+              Math.min(layer.height, y + finderRows),
+              this.yBounds
+            );
             if (cooperative && y + finderRows < layer.height) this.retryStart += yield;
           }
           layer.found = true;

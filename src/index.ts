@@ -312,15 +312,21 @@ function rsCached(eccWords: number): RsCache {
 }
 
 const RS_TMP = /* @__PURE__ */ new Int32Array(8);
-// Reed-Solomon parity via LFSR remainder, four coefficients a word: each
+const DATA_TMP = /* @__PURE__ */ new Uint8Array(2956);
+
+// Reed-Solomon LFSR remainder into RS_TMP, four coefficients per word: each
 // data byte shifts the remainder down one byte across the words and XORs
 // in the packed products row of the feedback byte.
-function rsEcc(data: Uint8Array, gen: Uint8Array, mul32: TArg<Int32Array>): Uint8Array {
-  const eccWords = gen.length;
-  const stride = mul32.length >>> 8;
+function rsRem(
+  data: Uint8Array,
+  start: number,
+  len: number,
+  stride: number,
+  mul32: TArg<Int32Array>
+): void {
   const last = stride - 1;
   const w = RS_TMP.fill(0, 0, stride);
-  for (let i = 0; i < data.length; i++) {
+  for (let i = start, end = start + len; i < end; i++) {
     let cur = w[0];
     const off = (data[i] ^ (cur & 0xff)) * stride;
     for (let k = 0; k < last; k++) {
@@ -330,19 +336,27 @@ function rsEcc(data: Uint8Array, gen: Uint8Array, mul32: TArg<Int32Array>): Uint
     }
     w[last] = (cur >>> 8) ^ mul32[off + last];
   }
+}
+
+// Reed-Solomon parity via LFSR remainder, four coefficients a word.
+function rsEcc(data: Uint8Array, gen: Uint8Array, mul32: TArg<Int32Array>): Uint8Array {
+  const eccWords = gen.length;
+  rsRem(data, 0, data.length, mul32.length >>> 8, mul32);
   const res = new Uint8Array(eccWords);
-  for (let j = 0; j < eccWords; j++) res[j] = w[j >>> 2] >>> (8 * (j & 3));
+  for (let j = 0; j < eccWords; j++) res[j] = RS_TMP[j >>> 2] >>> (8 * (j & 3));
   return res;
 }
 
-function capacity(ver: number, ecc: ErrorCorrection) {
-  const bytes = BYTES[ver - 1];
-  const words = WORDS_PER_BLOCK[ecc][ver - 1];
-  const numBlocks = ECC_BLOCKS[ecc][ver - 1];
-  const blockLen = Math.floor(bytes / numBlocks) - words;
-  const shortBlocks = numBlocks - (bytes % numBlocks);
-  return { words, numBlocks, shortBlocks, blockLen, capacity: (bytes - words * numBlocks) * 8 };
-}
+const dataBits = (ver: number, ecc: ErrorCorrection): number =>
+  (BYTES[ver - 1] - WORDS_PER_BLOCK[ecc][ver - 1] * ECC_BLOCKS[ecc][ver - 1]) << 3;
+
+const encodedBitCount = (type: EncodingType, dataLen: number): number => {
+  if (type === 'numeric') {
+    const r = dataLen % 3;
+    return ((dataLen / 3) | 0) * 10 + (r ? r * 3 + 1 : 0);
+  }
+  return type === 'alphanumeric' ? (dataLen >>> 1) * 11 + (dataLen & 1) * 6 : dataLen << 3;
+};
 
 const err = (msg: string): never => {
   throw new Error(msg);
@@ -379,17 +393,21 @@ function encodeData(
   ecc: ErrorCorrection,
   text: string,
   type: EncodingType,
-  utf8: Uint8Array | undefined
+  utf8: Uint8Array | undefined,
+  utf8Len: number = utf8 ? utf8.length : 0
 ): Uint8Array {
-  const cap = capacity(ver, ecc);
+  const totalBytes = BYTES[ver - 1];
+  const words = WORDS_PER_BLOCK[ecc][ver - 1];
+  const numBlocks = ECC_BLOCKS[ecc][ver - 1];
+  const dataBytes = totalBytes - words * numBlocks;
+  const capBits = dataBytes << 3;
   const lengthBits = LENGTH_BITS[type][Math.floor((ver + 7) / 17)];
-  const dataLen = type === 'byte' ? utf8!.length : text.length;
-  if (dataLen >= 1 << lengthBits) err('Capacity overflow');
-  const bytes = new Uint8Array(cap.capacity >>> 3);
-  // MSB-first bit accumulator, flushed a byte at a time. Pushes are <= 16
-  // bits and flushing keeps acc below 8 bits, so it never nears 32. Writes
-  // past the end fall off the Uint8Array exactly like the old per-bit
-  // writer's did; the overflow check below still sees the true bit count.
+  const dataLen = type === 'byte' ? utf8Len : text.length;
+  if (dataLen >= 1 << lengthBits || 4 + lengthBits + encodedBitCount(type, dataLen) > capBits)
+    err('Capacity overflow');
+  const res = new Uint8Array(totalBytes);
+  // Single-block symbols need no interleaving: pack directly into `res`.
+  const bytes = numBlocks === 1 ? res : DATA_TMP;
   let acc = 0;
   let accBits = 0;
   let bytePos = 0;
@@ -400,41 +418,60 @@ function encodeData(
   push(MODE_BITS[type], 4);
   push(dataLen, lengthBits);
   if (type === 'numeric') {
-    for (let i = 0; i < dataLen; i += 3) {
-      const n = Math.min(3, dataLen - i);
-      push(Number(text.slice(i, i + n)), [0, 4, 7, 10][n]);
+    let i = 0;
+    for (; i + 2 < dataLen; i += 3)
+      push(
+        (text.charCodeAt(i) - 48) * 100 +
+          (text.charCodeAt(i + 1) - 48) * 10 +
+          (text.charCodeAt(i + 2) - 48),
+        10
+      );
+    if (i < dataLen) {
+      const rem = dataLen - i;
+      push(
+        rem === 1
+          ? text.charCodeAt(i) - 48
+          : (text.charCodeAt(i) - 48) * 10 + (text.charCodeAt(i + 1) - 48),
+        rem * 3 + 1
+      );
     }
   } else if (type === 'alphanumeric') {
     for (let i = 0; i + 1 < dataLen; i += 2)
       push(ALNUM_VAL[text.charCodeAt(i)] * 45 + ALNUM_VAL[text.charCodeAt(i + 1)], 11);
     if (dataLen & 1) push(ALNUM_VAL[text.charCodeAt(dataLen - 1)], 6);
   } else {
-    for (let i = 0; i < utf8!.length; i++) push(utf8![i], 8);
+    // Mode (4) + byte length (8 or 16) always leaves accBits === 4.
+    const u = utf8!;
+    for (let i = 0; i < dataLen; i++) {
+      const b = u[i];
+      bytes[bytePos++] = ((acc << 4) | (b >>> 4)) & 0xff;
+      acc = b;
+    }
   }
-  let bitPos = bytePos * 8 + accBits;
-  if (bitPos > cap.capacity) err('Capacity overflow');
-  if (accBits) bytes[bytePos] = (acc << (8 - accBits)) & 0xff;
-  // Terminator/alignment zeros come from the flush; then pad codewords.
-  bitPos += Math.min(4, cap.capacity - bitPos);
-  if (bitPos & 7) bitPos += 8 - (bitPos & 7);
-  for (let i = bitPos >>> 3, pad = 0; i < bytes.length; i++, pad ^= 1) bytes[i] = pad ? 0x11 : 0xec;
-  // Split into RS blocks (short first), compute parity, interleave both.
-  const { words, numBlocks, shortBlocks, blockLen } = cap;
-  const rs = rsCached(words);
-  const blocks: Uint8Array[] = [];
-  const eccs: Uint8Array[] = [];
-  for (let i = 0, pos = 0; i < numBlocks; i++) {
-    const len = blockLen + (i < shortBlocks ? 0 : 1);
-    blocks.push(bytes.subarray(pos, pos + len));
-    eccs.push(rsEcc(blocks[i], rs.gen, rs.mul32));
+  const bitPos = bytePos * 8 + accBits;
+  if (accBits) bytes[bytePos++] = (acc << (8 - accBits)) & 0xff;
+  // Terminator + alignment zeros, then alternating pad codewords.
+  const padStart = (Math.min(capBits, bitPos + 4) + 7) >>> 3;
+  while (bytePos < padStart) bytes[bytePos++] = 0;
+  for (let i = padStart, pad = 0; i < dataBytes; i++, pad ^= 1) bytes[i] = pad ? 0x11 : 0xec;
+  // Compute RS parity and interleave blocks directly into `res`.
+  const { mul32 } = rsCached(words);
+  const stride = mul32.length >>> 8;
+  const blockLen = Math.floor(totalBytes / numBlocks) - words;
+  const shortBlocks = numBlocks - (totalBytes % numBlocks);
+  const longStart = blockLen * numBlocks;
+  for (let b = 0, pos = 0; b < numBlocks; b++) {
+    const isLong = b >= shortBlocks;
+    const len = blockLen + (isLong ? 1 : 0);
+    if (numBlocks > 1) {
+      for (let j = 0; j < blockLen; j++) res[j * numBlocks + b] = bytes[pos + j];
+      if (isLong) res[longStart + (b - shortBlocks)] = bytes[pos + blockLen];
+    }
+    rsRem(bytes, pos, len, stride, mul32);
+    for (let j = 0; j < words; j++)
+      res[dataBytes + j * numBlocks + b] = RS_TMP[j >>> 2] >>> (8 * (j & 3));
     pos += len;
   }
-  const res = new Uint8Array(bytes.length + words * numBlocks);
-  let p = 0;
-  for (let i = 0; i <= blockLen; i++) {
-    for (const b of blocks) if (i < b.length) res[p++] = b[i];
-  }
-  for (let i = 0; i < words; i++) for (const e of eccs) res[p++] = e[i];
   return res;
 }
 
@@ -479,11 +516,11 @@ const POP16: Uint8Array = /* @__PURE__ */ (() => {
 const popcnt = (n: number): number => POP16[n & 0xffff] + POP16[n >>> 16];
 
 const TRANSPOSE_TMP = /* @__PURE__ */ new Int32Array(32);
+const T32_MASKS = [0x55555555, 0x33333333, 0x0f0f0f0f, 0x00ff00ff, 0x0000ffff];
 // 32x32 in-place bit-matrix transpose (butterfly network).
 function transpose32(a: Int32Array): void {
-  const masks = [0x55555555, 0x33333333, 0x0f0f0f0f, 0x00ff00ff, 0x0000ffff];
   for (let stage = 0; stage < 5; stage++) {
-    const m = masks[stage];
+    const m = T32_MASKS[stage];
     const s = 1 << stage;
     for (let i = 0; i < 32; i += s << 1) {
       for (let k = 0; k < s; k++) {
@@ -562,7 +599,9 @@ function runsPenaltyVertical(m: Mat): number {
 }
 
 // N3: count 1011101 finder ratio with 4 light modules before/after, vertical,
-// both patterns at once across a 32-column stripe.
+// both patterns at once across a 32-column stripe. Both patterns share the
+// center `r4 & ~r5 & r6` and are mutually exclusive per bit, so one popcnt
+// guarded by `hit !== 0` skips >98% of rows.
 function finderPenaltyVertical(m: Mat): number {
   const { size, words, v } = m;
   const tail = size & 31 ? ~(-1 << (size & 31)) : -1;
@@ -584,9 +623,14 @@ function finderPenaltyVertical(m: Mat): number {
     let r9 = v[(i += words)];
     for (let y = 0; y <= size - 11; y++) {
       const r10 = v[(i += words)];
-      const m0 = valid & r0 & ~r1 & r2 & r3 & r4 & ~r5 & r6 & ~(r7 | r8 | r9 | r10);
-      const m1 = valid & ~(r0 | r1 | r2 | r3) & r4 & ~r5 & r6 & r7 & r8 & ~r9 & r10;
-      count += popcnt(m0) + popcnt(m1);
+      const hit =
+        valid &
+        r4 &
+        ~r5 &
+        r6 &
+        ((r0 & ~r1 & r2 & r3 & ~(r7 | r8 | r9 | r10)) |
+          (~(r0 | r1 | r2 | r3) & r7 & r8 & ~r9 & r10));
+      if (hit) count += popcnt(hit);
       r0 = r1;
       r1 = r2;
       r2 = r3;
@@ -602,49 +646,59 @@ function finderPenaltyVertical(m: Mat): number {
   return count;
 }
 
-function penalty(m: Mat, t: Mat): number {
-  transposeMat(m, t);
-  return penaltyScore(m, t);
-}
-
-// Score a symbol given both orientations. Split from penalty() so the 8-mask
-// loop can supply a transposed candidate assembled by XOR (transposition is a
-// bit permutation, so T(data^plane) = T(data)^T(plane)) instead of paying a
-// butterfly transpose per mask. `limit` is the best score seen so far in that
-// race: all terms are non-negative, so once a partial sum reaches it this
-// mask can no longer win and the remaining scans — notably the expensive N3
-// finder search — are skipped. The partial is only ever compared to `limit`.
-function penaltyScore(m: Mat, t: Mat, limit: number = Infinity): number {
+// Single column-major pass over `m` computing N1 (vertical runs), N2 (2x2
+// boxes, reusing `d3 = a0 ^ a1` and `eqH0` across rows), and N4 (dark ratio).
+// Evaluates ~75% of the total penalty without touching the transposed matrix.
+function scoreVertBoxesDark(m: Mat, limit: number): number {
   const { size, words, v } = m;
-  const adjacent = runsPenaltyVertical(m) + runsPenaltyVertical(t);
-  if (adjacent >= limit) return adjacent;
-  // N2: 3 points per 2x2 same-color box (overlapping). Valid left-edge
-  // positions in the last word: one less than the bits it actually holds.
+  const tail = size & 31 ? ~(-1 << (size & 31)) : -1;
   const tail2 = ~(-1 << (size - 32 * (words - 1) - 1));
+  let runs = 0;
   let boxes = 0;
   let dark = 0;
-  for (let y = 0; y < size; y++) {
-    for (let wi = 0; wi < words; wi++) {
-      const a0 = v[y * words + wi];
-      dark += popcnt(a0);
-      if (y === size - 1) continue;
-      const a1 = v[(y + 1) * words + wi];
-      const n0 = wi + 1 < words ? v[y * words + wi + 1] : 0;
-      const n1 = wi + 1 < words ? v[(y + 1) * words + wi + 1] : 0;
-      const eqV = ~(a0 ^ a1);
-      const eqH0 = ~(a0 ^ ((a0 >>> 1) | (n0 << 31)));
-      const eqH1 = ~(a1 ^ ((a1 >>> 1) | (n1 << 31)));
-      let w = eqV & eqH0 & eqH1;
-      if (wi === words - 1) w &= tail2;
-      boxes += popcnt(w);
+  for (let wi = 0; wi < words; wi++) {
+    const isLast = wi === words - 1;
+    const valid = isLast ? tail : -1;
+    const bMask = isLast ? tail2 : -1;
+    let idx = wi;
+    let a0 = v[idx];
+    dark += popcnt(a0);
+    let eqH0 = ~(a0 ^ ((a0 >>> 1) | (isLast ? 0 : v[idx + 1] << 31)));
+    let dPrev = -1;
+    let d0 = -1;
+    let d1 = -1;
+    let d2 = -1;
+    for (let y = 1; y < size; y++) {
+      idx += words;
+      const a1 = v[idx];
+      dark += popcnt(a1);
+      const d3 = a0 ^ a1;
+      const eqH1 = ~(a1 ^ ((a1 >>> 1) | (isLast ? 0 : v[idx + 1] << 31)));
+      const bw = ~d3 & eqH0 & eqH1 & bMask;
+      if (bw) boxes += popcnt(bw);
+      if (y >= 4) {
+        const w = ~(d0 | d1 | d2 | d3) & valid;
+        if (w) runs += popcnt(w) + 2 * popcnt(w & dPrev);
+      }
+      dPrev = d0;
+      d0 = d1;
+      d1 = d2;
+      d2 = d3;
+      a0 = a1;
+      eqH0 = eqH1;
     }
+    if (runs + 3 * boxes >= limit) return runs + 3 * boxes;
   }
   const total = size * size;
   const darkSteps = Math.ceil(
     Math.max(0, Math.abs(dark * 100 - total * 50) - total * 5) / (total * 5)
   );
-  const partial = adjacent + 3 * boxes + 10 * darkSteps;
-  if (partial >= limit) return partial;
+  return runs + 3 * boxes + 10 * darkSteps;
+}
+
+function penalty(m: Mat, t: Mat): number {
+  transposeMat(m, t);
+  const partial = scoreVertBoxesDark(m, Infinity) + runsPenaltyVertical(t);
   return partial + 40 * (finderPenaltyVertical(m) + finderPenaltyVertical(t));
 }
 
@@ -808,9 +862,8 @@ function buildSymCache(ver: number): SymCache {
 }
 
 // Template copy + data-bit scatter along the cached zigzag order, then mask
-// selection: XOR candidates wordwise (both orientations, from the cached
-// transposed planes), score the test form, keep the first lowest
-// (deterministic ties, python-qrcode compatible).
+// selection: XOR candidates wordwise (lazily for the transpose), score the
+// test form, keep the first lowest (deterministic ties, python-qrcode compatible).
 function drawSymbol(
   ver: number,
   ecc: ErrorCorrection,
@@ -821,36 +874,44 @@ function drawSymbol(
   if (symCache === undefined || symCache.ver !== ver) symCache = buildSymCache(ver);
   const { tpl, pos, pair, planes, planesT, work } = symCache;
   const [m, t, cand, candT] = work;
-  m.v.set(tpl);
+  const mv = m.v;
+  mv.set(tpl);
   const need = Math.min(8 * data.length, pos.length); // trailing remainder bits stay 0
   for (let i = 0; i < need; i += 2) {
     const two = (data[i >>> 3] >>> (6 - (i & 7))) & 3;
-    if (two === 0) continue;
     const pr = pair[i >>> 1];
-    if (pr & 1) m.v[pr >>> 6] |= two << ((pr >>> 1) & 31);
-    else {
+    if (pr & 1) mv[pr >>> 6] |= two << ((pr >>> 1) & 31);
+    else if (two) {
       if (two & 2) {
         const p = pos[i];
-        m.v[p >>> 5] |= 1 << (p & 31);
+        mv[p >>> 5] |= 1 << (p & 31);
       }
       if (two & 1) {
         const p = pos[i + 1];
-        m.v[p >>> 5] |= 1 << (p & 31);
+        mv[p >>> 5] |= 1 << (p & 31);
       }
     }
   }
   let mask = maskIdx;
   if (mask === undefined) {
     transposeMat(m, t); // the only transpose per encode; every mask reuses it
+    const tv = t.v;
+    const cv = cand.v;
+    const ctv = candT.v;
+    const n = cv.length;
     let bestScore = Infinity;
     for (let p = 0; p < 8; p++) {
       const pv = planes[p];
+      for (let i = 0; i < n; i++) cv[i] = mv[i] ^ pv[i];
+      let score = scoreVertBoxesDark(cand, bestScore);
+      if (score >= bestScore) continue;
       const ptv = planesT[p];
-      for (let i = 0; i < cand.v.length; i++) {
-        cand.v[i] = m.v[i] ^ pv[i];
-        candT.v[i] = t.v[i] ^ ptv[i];
-      }
-      const score = penaltyScore(cand, candT, bestScore);
+      for (let i = 0; i < n; i++) ctv[i] = tv[i] ^ ptv[i];
+      score += runsPenaltyVertical(candT);
+      if (score >= bestScore) continue;
+      score += 40 * finderPenaltyVertical(cand);
+      if (score >= bestScore) continue;
+      score += 40 * finderPenaltyVertical(candT);
       if (score < bestScore) {
         bestScore = score;
         mask = p;
@@ -858,7 +919,7 @@ function drawSymbol(
     }
   }
   const pv = planes[mask!];
-  for (let i = 0; i < m.v.length; i++) m.v[i] ^= pv[i];
+  for (let i = 0; i < mv.length; i++) mv[i] ^= pv[i];
   if (!test) drawInfo(m, ver, ecc, mask!);
   return m;
 }
@@ -875,32 +936,39 @@ const asString = (s: unknown, title: string): string => {
   return s;
 };
 
-// Exact byte count produced by WHATWG TextEncoder, without allocating the
-// encoded buffer. Lone surrogates become the three-byte replacement character.
-function utf8Length(str: string): number {
-  let length = 0;
-  for (let i = 0; i < str.length; i++) {
+// Fast ASCII-first UTF-8 encoder into a reusable scratch buffer; falls back to
+// WHATWG length check + cached TextEncoder on non-ASCII (zero alloc on overflow).
+const UTF8_TMP = /* @__PURE__ */ new Uint8Array(2956);
+let utf8Enc: TextEncoder | undefined;
+function encodeUtf8(str: string, maxBytes: number): [Uint8Array, number] {
+  const len = str.length;
+  if (len > maxBytes) err('Capacity overflow');
+  for (let i = 0; i < len; i++) {
     const c = str.charCodeAt(i);
-    if (c < 0x80) length++;
-    else if (c < 0x800) length += 2;
-    else if (c < 0xd800 || c > 0xdfff) length += 3;
-    else if (c <= 0xdbff && i + 1 < str.length) {
-      const next = str.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        length += 4;
-        i++;
-      } else length += 3;
-    } else length += 3;
+    if (c >= 0x80) {
+      let n = i;
+      for (let j = i; j < len; j++) {
+        const u = str.charCodeAt(j);
+        if (u < 0x80) n++;
+        else if (u < 0x800) n += 2;
+        else if (u < 0xd800 || u > 0xdfff) n += 3;
+        else if (u <= 0xdbff && j + 1 < len && (str.charCodeAt(j + 1) & 0xfc00) === 0xdc00) {
+          n += 4;
+          j++;
+        } else n += 3;
+      }
+      if (n > maxBytes) err('Capacity overflow');
+      const out = (utf8Enc ??= new TextEncoder()).encode(str);
+      return [out, out.length];
+    }
+    UTF8_TMP[i] = c;
   }
-  return length;
+  return [UTF8_TMP, len];
 }
 
 function byteCapacity(ver: number, ecc: ErrorCorrection): number {
   const lengthBits = LENGTH_BITS.byte[Math.floor((ver + 7) / 17)];
-  return Math.min(
-    (1 << lengthBits) - 1,
-    Math.floor((capacity(ver, ecc).capacity - 4 - lengthBits) / 8)
-  );
+  return Math.min((1 << lengthBits) - 1, (dataBits(ver, ecc) - 4 - lengthBits) >>> 3);
 }
 
 // Copied from noble/hashes utils.ts.
@@ -918,15 +986,12 @@ export function _isBytes(a: unknown): a is Uint8Array {
   );
 }
 
-// Rendering context: the finished matrix plus output geometry; `map`
-// translates an output coordinate to its module index (-1 in the border).
+// Rendering context: the finished matrix plus output geometry.
 // One module-level function per output format, instead of branches inside
 // encodeQR: as one function they would share a single V8 optimization unit
 // and type-feedback pool, so editing one format's code could slow down
 // another format's hot loop. Keep them split.
-type Raster = { m: Mat; W: number; map: Int32Array };
-const dark = (r: Raster, x: number, y: number): boolean =>
-  r.map[x] >= 0 && r.map[y] >= 0 && matGet(r.m, r.map[x], r.map[y]) === 1;
+type Raster = { m: Mat; W: number; border: number; scale: number };
 
 // Control chars come from runtime char codes, never string literals:
 // minifiers re-encode a literal '\n' — and constant-fold a bare
@@ -937,79 +1002,103 @@ const CTRL = [10, 27]; // [newline, ESC]
 const NL = /* @__PURE__ */ String.fromCharCode(CTRL[0]);
 
 function renderRaw(r: Raster): boolean[][] {
-  const { m, W, map } = r;
+  const { m, W, border, scale } = r;
+  const { size, words, v } = m;
+  const blank: boolean[] = new Array(W).fill(false);
   const res: boolean[][] = new Array(W);
-  const { words, v } = m;
-  for (let y = 0; y < W; y++) {
-    const my = map[y];
-    const row: boolean[] = new Array(W);
-    if (my < 0) {
-      for (let x = 0; x < W; x++) row[x] = false;
-    } else {
-      const base = my * words;
-      for (let x = 0; x < W; x++) {
-        const mx = map[x];
-        row[x] = mx >= 0 && ((v[base + (mx >>> 5)] >>> (mx & 31)) & 1) === 1;
+  const pad = border * scale;
+  for (let y = 0; y < W; y++) res[y] = blank.slice();
+  for (let my = 0; my < size; my++) {
+    const y = pad + my * scale;
+    const row = res[y];
+    const base = my * words;
+    for (let wi = 0; wi < words; wi++) {
+      for (let w = v[base + wi]; w; w &= w - 1) {
+        const x = pad + ((wi << 5) + 31 - Math.clz32(w & -w)) * scale;
+        for (let s = 0; s < scale; s++) row[x + s] = true;
       }
     }
-    res[y] = row;
+    for (let s = 1; s < scale; s++) res[y + s] = row.slice();
   }
   return res;
 }
 
-// Half-block glyphs by (upper, lower) darkness, and every four-cell
-// sequence of them, so a line grows four glyphs per concatenation.
+// Half-block glyphs by (upper, lower) darkness, and every 4-column pair
+// indexed by (top4 << 4) | bot4 (LSB-first, matching Mat's bit packing).
 const GLYPH = ['█', '▀', '▄', ' '];
 const QUAD: string[] = /* @__PURE__ */ (() => {
   const t: string[] = [];
-  for (let i = 0; i < 256; i++)
-    t.push(GLYPH[i >> 6] + GLYPH[(i >> 4) & 3] + GLYPH[(i >> 2) & 3] + GLYPH[i & 3]);
+  for (let i = 0; i < 256; i++) {
+    let s = '';
+    for (let k = 0; k < 4; k++) s += GLYPH[(((i >>> (4 + k)) & 1) << 1) | ((i >>> k) & 1)];
+    t.push(s);
+  }
   return t;
 })();
 
 function renderAscii(r: Raster): string {
-  const { m, W, map } = r;
-  const { words, v } = m;
+  const { m, W, border, scale } = r;
+  const { size, words, v } = m;
+  const pad = border * scale;
+  const scaled = scale > 1 ? GLYPH.map((g) => g.repeat(scale)) : GLYPH;
   let out = '';
   for (let y = 0; y < W; y += 2) {
-    const my0 = map[y];
-    const my1 = y + 1 < W ? map[y + 1] : -2; // past the bottom edge reads dark
+    const my0 = ((y / scale) | 0) - border;
+    const past = y + 1 >= W; // past the bottom edge reads dark
+    const my1 = (((y + 1) / scale) | 0) - border;
+    const in0 = my0 >= 0 && my0 < size;
+    const in1 = !past && my1 >= 0 && my1 < size;
+    const fill = past ? '▀' : '█';
+    if (!in0 && !in1) {
+      out += fill.repeat(W) + NL;
+      continue;
+    }
+    const side = fill.repeat(pad);
+    out += side;
     const b0 = my0 * words;
     const b1 = my1 * words;
-    let acc = 0;
-    let n = 0;
-    for (let x = 0; x < W; x++) {
-      const mx = map[x];
-      let g = my1 === -2 ? 1 : 0;
-      if (mx >= 0) {
-        if (my0 >= 0 && (v[b0 + (mx >>> 5)] >>> (mx & 31)) & 1) g |= 2;
-        if (my1 >= 0 && (v[b1 + (mx >>> 5)] >>> (mx & 31)) & 1) g |= 1;
+    if (scale === 1) {
+      const botFill = past ? -1 : 0;
+      for (let wi = 0; wi < words; wi++) {
+        let w0 = in0 ? v[b0 + wi] : 0;
+        let w1 = in1 ? v[b1 + wi] : botFill;
+        // Every QR size is 21 + 4*(ver-1) === 1 (mod 4): whole quads + 1 final column.
+        const chunks = wi < words - 1 ? 8 : (size & 31) >>> 2;
+        for (let c = 0; c < chunks; c++, w0 >>>= 4, w1 >>>= 4)
+          out += QUAD[((w0 & 15) << 4) | (w1 & 15)];
+        if (wi === words - 1) out += GLYPH[((w0 & 1) << 1) | (w1 & 1)];
       }
-      acc = (acc << 2) | g;
-      if (++n === 4) {
-        out += QUAD[acc];
-        acc = 0;
-        n = 0;
+    } else {
+      const botBit = past ? 1 : 0;
+      for (let mx = 0; mx < size; mx++) {
+        let g = botBit;
+        if (in0 && (v[b0 + (mx >>> 5)] >>> (mx & 31)) & 1) g |= 2;
+        if (in1 && (v[b1 + (mx >>> 5)] >>> (mx & 31)) & 1) g |= 1;
+        out += scaled[g];
       }
     }
-    for (let i = 0; i < n; i++) out += GLYPH[(acc >> (2 * (n - 1 - i))) & 3];
-    out += NL;
+    out += side + NL;
   }
   return out;
 }
 
 function renderTerm(r: Raster): string {
-  const W = r.W;
+  const { m, W, border, scale } = r;
+  const { size, words, v } = m;
   const esc = String.fromCharCode(CTRL[1]);
-  const reset = esc + '[0m';
-  let out = '';
-  for (let y = 0; y < W; y++) {
-    for (let x = 0; x < W; x++) {
-      out += dark(r, x, y) ? `${esc}[40m  ${reset}` : `${esc}[1;47m  ${reset}`;
-    }
-    out += NL;
+  const blk = `${esc}[40m  ${esc}[0m`;
+  const wht = `${esc}[1;47m  ${esc}[0m`;
+  const pad = border * scale;
+  const edge = (wht.repeat(W) + NL).repeat(pad);
+  const side = wht.repeat(pad);
+  let out = edge;
+  for (let my = 0; my < size; my++) {
+    let row = side;
+    for (let mx = 0, base = my * words; mx < size; mx++)
+      row += ((v[base + (mx >>> 5)] >>> (mx & 31)) & 1 ? blk : wht).repeat(scale);
+    out += (row + side + NL).repeat(scale);
   }
-  return out;
+  return out + edge;
 }
 
 // Character counts of a path coordinate and of a signed move offset, so the
@@ -1019,109 +1108,145 @@ const digits = (n: number): number =>
 const chars = (d: number): number => (d < 0 ? 1 + digits(-d) : digits(d));
 
 // Finished path commands for the two common relative moves (same row, next
-// row) with the `h-1` return, keyed by (dy, dx) for one output width: the
-// coordinates never change between symbols of the same size, so the number
-// formatting is paid once per distinct move.
+// row) with the `h-1` return, keyed by (dy, dx) for one output width, plus
+// an 8-bit chunk table for same-row dark runs at x >= 10 (where relative
+// `m<dx> 0h1v1h-1Z` is guaranteed to win over absolute `M<x> <y>`).
 let svgCache: { W: number; cmds: string[] } | undefined;
+let svgTail: string[] | undefined;
 
 function renderSvg(r: Raster, optimize: boolean): string {
-  const { m, W, map } = r;
-  const { words, v } = m;
-  if (svgCache === undefined || svgCache.W !== W) svgCache = { W, cmds: new Array(4 * W) };
-  const cmds = svgCache.cmds;
+  const { m, W, border, scale } = r;
+  const { size, words, v } = m;
   let out = `<svg viewBox="0 0 ${W} ${W}" xmlns="http://www.w3.org/2000/svg">`;
+  const pad = border * scale;
+  if (optimize && (svgCache === undefined || svgCache.W !== W))
+    svgCache = { W, cmds: new Array(4 * W) };
+  const cmds = svgCache?.cmds;
+  if (optimize && scale === 1 && svgTail === undefined) {
+    svgTail = new Array(256);
+    svgTail[0] = '';
+    for (let b = 1; b < 256; b++) {
+      let prev = -1;
+      let s = '';
+      for (let bit = 0; bit < 8; bit++) {
+        if ((b >>> bit) & 1) {
+          if (prev >= 0) s += `m${bit - prev} 0h1v1h-1Z`;
+          prev = bit;
+        }
+      }
+      svgTail[b] = s;
+    }
+  }
   let pathData = '';
   let prevX = 0;
   let prevY = 0;
   let hasPrev = false;
-  for (let y = 0; y < W; y++) {
-    const my = map[y];
-    if (my < 0) continue;
+  const emit = (x: number, y: number) => {
+    // The shorter move wins, relative on ties; only the winner is built.
+    const dx = x - prevX;
+    const dy = y - prevY;
+    let cmd: string;
+    if (hasPrev && x >= 10 && dy <= 1 && chars(dx) + 1 <= digits(x) + digits(y)) {
+      const k = (2 * dy + 1) * W + dx;
+      cmd = cmds![k] ?? (cmds![k] = `m${dx} ${dy}h1v1h-1Z`);
+    } else {
+      const mv =
+        hasPrev && chars(dx) + chars(dy) <= digits(x) + digits(y) ? `m${dx} ${dy}` : `M${x} ${y}`;
+      cmd = `${mv}h1v1${x < 10 ? `H${x}` : 'h-1'}Z`;
+    }
+    pathData += cmd;
+    prevX = x;
+    prevY = y;
+    hasPrev = true;
+  };
+  for (let my = 0; my < size; my++) {
     const base = my * words;
-    for (let x = 0; x < W; x++) {
-      const mx = map[x];
-      if (mx < 0 || !((v[base + (mx >>> 5)] >>> (mx & 31)) & 1)) continue;
-      if (!optimize) {
-        out += `<rect x="${x}" y="${y}" width="1" height="1" />`;
-        continue;
+    if (optimize && scale === 1) {
+      const y = my + border;
+      let rowHasPrev = false;
+      for (let wi = 0; wi < words; wi++) {
+        const w = v[base + wi];
+        if (w === 0) continue;
+        const xWord = border + (wi << 5);
+        for (let bi = 0; bi < 4; bi++) {
+          const b = (w >>> (bi << 3)) & 0xff;
+          if (b === 0) continue;
+          const x0 = xWord + (bi << 3);
+          if (rowHasPrev && x0 >= 10) {
+            const dx = x0 + 31 - Math.clz32(b & -b) - prevX;
+            pathData += cmds![W + dx] ?? (cmds![W + dx] = `m${dx} 0h1v1h-1Z`);
+            pathData += svgTail![b];
+            prevX = x0 + 31 - Math.clz32(b);
+          } else {
+            for (let rem = b; rem; rem &= rem - 1) {
+              emit(x0 + 31 - Math.clz32(rem & -rem), y);
+              rowHasPrev = true;
+            }
+          }
+        }
       }
-      // The shorter move wins, relative on ties; only the winner is built.
-      const dx = x - prevX;
-      const dy = y - prevY;
-      let cmd: string;
-      if (hasPrev && x >= 10 && dy <= 1 && chars(dx) + 1 <= digits(x) + digits(y)) {
-        const k = (2 * dy + 1) * W + dx;
-        cmd = cmds[k];
-        if (cmd === undefined) cmd = cmds[k] = `m${dx} ${dy}h1v1h-1Z`;
-      } else {
-        let mv: string;
-        if (hasPrev) {
-          mv = chars(dx) + chars(dy) <= digits(x) + digits(y) ? `m${dx} ${dy}` : `M${x} ${y}`;
-        } else mv = `M${x} ${y}`;
-        cmd = `${mv}h1v1${x < 10 ? `H${x}` : 'h-1'}Z`;
+    } else {
+      for (let sy = 0; sy < scale; sy++) {
+        const y = pad + my * scale + sy;
+        for (let wi = 0; wi < words; wi++) {
+          for (let w = v[base + wi]; w; w &= w - 1) {
+            const xBase = pad + ((wi << 5) + 31 - Math.clz32(w & -w)) * scale;
+            for (let sx = 0; sx < scale; sx++) {
+              if (optimize) emit(xBase + sx, y);
+              else out += `<rect x="${xBase + sx}" y="${y}" width="1" height="1" />`;
+            }
+          }
+        }
       }
-      pathData += cmd;
-      prevX = x;
-      prevY = y;
-      hasPrev = true;
     }
   }
   if (optimize) out += `<path d="${pathData}"/>`;
   return out + '</svg>';
 }
 
+const GIF_HDR = /* @__PURE__ */ Uint8Array.of(0x47, 0x49, 0x46, 0x38, 0x37, 0x61); // 'GIF87a'
+
 function renderGif(r: Raster): Uint8Array<ArrayBuffer> {
-  const W = r.W;
+  const { m, W, border, scale } = r;
+  const { size, words, v } = m;
   const pixels = W * W;
   const N = 126; // pixels per LZW chunk, 8-bit codes until the next clear
   const fullChunks = Math.floor(pixels / N);
   const tail = pixels % N;
   const out = new Uint8Array(408 + fullChunks * (N + 2) + 2 + tail + 4);
-  let p = 0;
-  const u16 = (v: number) => {
-    out[p++] = v & 0xff;
-    out[p++] = v >>> 8;
-  };
-  for (const b of [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) out[p++] = b; // 'GIF87a'
-  u16(W);
-  u16(W);
-  out[p++] = 0xf6;
-  p += 2;
-  out[p++] = 0xff;
-  out[p++] = 0xff;
-  out[p++] = 0xff;
-  p += 3 * 127; // palette: 0 = white, 1 = black
-  out[p++] = 0x2c;
-  p += 4;
-  u16(W);
-  u16(W);
-  out[p++] = 0x00;
-  out[p++] = 0x07;
-  // Pixel rows are built once per module row (border and scale-repeated
-  // output rows reuse the buffer) and block-copied back to back into the
-  // unused tail of the output, then spread forward chunk by chunk: every
-  // chunk lands at or before its source, so the moves never clobber
-  // pixels still to be copied.
-  const { m, map } = r;
-  const { words, v } = m;
-  const row = new Uint8Array(W);
+  out.set(GIF_HDR, 0);
+  out[6] = out[8] = out[402] = out[404] = W & 0xff;
+  out[7] = out[9] = out[403] = out[405] = W >>> 8;
+  out[10] = 0xf6;
+  out[13] = out[14] = out[15] = 0xff; // palette: 0 = white, 1 = black
+  out[397] = 0x2c;
+  out[407] = 0x07;
+  // Unpack module rows straight into the zero-initialized tail of `out`
+  // (skipping border rows/margins), then spread forward chunk by chunk: every
+  // chunk lands at or before its source, so the moves never clobber pixels.
+  const pad = border * scale;
   const src = out.length - 4 - pixels;
-  let prevMy = -2;
-  for (let y = 0, q = src; y < W; y++, q += W) {
-    const my = map[y];
-    if (my !== prevMy) {
-      prevMy = my;
-      row.fill(0);
-      if (my >= 0) {
-        const base = my * words;
-        for (let x = 0; x < W; x++) {
-          const mx = map[x];
-          if (mx >= 0) row[x] = (v[base + (mx >>> 5)] >>> (mx & 31)) & 1;
-        }
+  for (let my = 0, q = src + pad * W; my < size; my++) {
+    const base = my * words;
+    const rowStart = q;
+    let x = rowStart + pad;
+    for (let wi = 0; wi < words; wi++) {
+      let w = v[base + wi];
+      const bits = wi === words - 1 ? size - (wi << 5) : 32;
+      if (w === 0) {
+        x += bits * scale;
+        continue;
+      }
+      if (scale === 1) {
+        for (let b = 0; b < bits; b++, w >>>= 1) out[x++] = w & 1;
+      } else {
+        for (let b = 0; b < bits; b++, w >>>= 1, x += scale) if (w & 1) out.fill(1, x, x + scale);
       }
     }
-    out.set(row, q);
+    q += W;
+    for (let s = 1; s < scale; s++, q += W) out.copyWithin(q, rowStart, rowStart + W);
   }
+  let p = 408;
   for (let i = 0, s = src; i < pixels; i += N, s += N) {
     const n = pixels - i < N ? pixels - i : N;
     out[p++] = n + 1;
@@ -1141,15 +1266,16 @@ function renderGif(r: Raster): Uint8Array<ArrayBuffer> {
 }
 
 // data-url: the same GIF, base64-wrapped for direct <img src> use.
-// toBase64 (ES2026) where the engine has it; chunked btoa elsewhere —
-// fromCharCode over the whole buffer would blow the argument-count limit.
+// toBase64 (ES2026) where the engine has it; chunked fromCharCode.apply + btoa
+// elsewhere (avoids iterator-spread overhead and stays below arg-count limits).
 function gifDataUrl(gif: Uint8Array): string {
   const g = gif as Uint8Array & { toBase64?: () => string };
   let b64: string;
   if (typeof g.toBase64 === 'function') b64 = g.toBase64();
   else {
     let bin = '';
-    for (let i = 0; i < g.length; i += 8192) bin += String.fromCharCode(...g.subarray(i, i + 8192));
+    for (let i = 0; i < g.length; i += 8192)
+      bin += String.fromCharCode.apply(null, g.subarray(i, i + 8192) as unknown as number[]);
     b64 = btoa(bin);
   }
   return 'data:image/gif;base64,' + b64;
@@ -1180,9 +1306,11 @@ export function encodeQR(
   if (ver !== undefined) ver = asVersion(ver);
   const ecc = opts.ecc !== undefined ? opts.ecc : 'medium';
   if (!ECC_LEVELS.includes(ecc)) err(`invalid ecc=${ecc}`);
-  const encoding = opts.encoding !== undefined ? opts.encoding : detectType(text);
+  const explicitEnc = opts.encoding !== undefined;
+  const encoding = explicitEnc ? opts.encoding! : detectType(text);
   if (!LENGTH_BITS[encoding]) err(`invalid encoding=${encoding}`);
-  if (encoding !== 'byte') {
+  // Skip validation scan when detectType just proved every char fits the mode.
+  if (explicitEnc && encoding !== 'byte') {
     const limit = encoding === 'numeric' ? 10 : ALPHANUMERIC.length;
     for (let i = 0; i < text.length; i++) {
       const v = ALNUM_VAL[text.charCodeAt(i)]; // undefined past 127
@@ -1195,40 +1323,31 @@ export function encodeQR(
   if (opts.mask !== undefined && (asNum(opts.mask, 'opts.mask') < 0 || opts.mask > 7))
     err(`invalid mask=${opts.mask}`);
   const textEncoder = opts.textEncoder;
-  // Reject impossible built-in UTF-8 payloads before TextEncoder duplicates a
-  // potentially huge input. A custom encoder may intentionally emit fewer
-  // bytes, so its output remains the source of truth.
-  if (encoding === 'byte' && textEncoder === undefined) {
-    const maxBytes = byteCapacity(ver === undefined ? 40 : ver, ecc);
-    if (text.length > maxBytes || utf8Length(text) > maxBytes) err('Capacity overflow');
+  let utf8: Uint8Array | undefined;
+  let dataLen = text.length;
+  if (encoding === 'byte') {
+    if (textEncoder === undefined) {
+      [utf8, dataLen] = encodeUtf8(text, byteCapacity(ver === undefined ? 40 : ver, ecc));
+    } else {
+      utf8 = textEncoder(text);
+      if (!_isBytes(utf8))
+        throw new TypeError(`"opts.textEncoder" expected Uint8Array, got type=${typeof utf8}`);
+      dataLen = utf8.length;
+    }
   }
-  const utf8 =
-    encoding === 'byte'
-      ? (textEncoder !== undefined ? textEncoder : (s: string) => new TextEncoder().encode(s))(text)
-      : undefined;
-  if (utf8 !== undefined && !_isBytes(utf8))
-    throw new TypeError(`"opts.textEncoder" expected Uint8Array, got type=${typeof utf8}`);
-  const dataLen = encoding === 'byte' ? utf8!.length : text.length;
-  // Encoded payload bit count, for capacity checks without encoding.
-  const encodedBits =
-    encoding === 'numeric'
-      ? Math.floor(dataLen / 3) * 10 + [0, 4, 7][dataLen % 3]
-      : encoding === 'alphanumeric'
-        ? Math.floor(dataLen / 2) * 11 + (dataLen % 2) * 6
-        : dataLen * 8;
+  const encodedBits = encodedBitCount(encoding, dataLen);
   if (ver === undefined) {
     for (ver = 1; ver <= 40; ver++) {
       const lengthBits = LENGTH_BITS[encoding][Math.floor((ver + 7) / 17)];
-      if (dataLen < 1 << lengthBits && 4 + lengthBits + encodedBits <= capacity(ver, ecc).capacity)
-        break;
+      if (dataLen < 1 << lengthBits && 4 + lengthBits + encodedBits <= dataBits(ver, ecc)) break;
     }
     if (ver > 40) err('Capacity overflow');
   } else {
     const lengthBits = LENGTH_BITS[encoding][Math.floor((ver + 7) / 17)];
-    if (dataLen >= 1 << lengthBits || 4 + lengthBits + encodedBits > capacity(ver, ecc).capacity)
+    if (dataLen >= 1 << lengthBits || 4 + lengthBits + encodedBits > dataBits(ver, ecc))
       err('Capacity overflow');
   }
-  const data = encodeData(ver, ecc, text, encoding, utf8);
+  const data = encodeData(ver, ecc, text, encoding, utf8, dataLen);
   const m = drawSymbol(ver, ecc, data, opts.mask);
   const border = opts.border === undefined ? 2 : asNum(opts.border, 'opts.border');
   // A quiet zone is required (ISO/IEC 18004:2024 §5.3.8). Consumers that
@@ -1238,8 +1357,6 @@ export function encodeQR(
   if (border <= 0) throw new RangeError(`invalid border=${border}`);
   const scale = opts.scale === undefined ? 1 : asNum(opts.scale, 'opts.scale');
   if (scale <= 0 || scale > 1024) throw new RangeError(`invalid scale factor: ${scale}`);
-  // Output dimensions with quiet zone and scaling applied on the fly; `map`
-  // translates an output coordinate to its module index (-1 in the border).
   const W = (m.size + 2 * border) * scale;
   // Every renderer does O(W^2) work. Compact outputs can safely use a 4x
   // dimension limit; raw arrays and verbose terminal/SVG strings cannot.
@@ -1251,12 +1368,7 @@ export function encodeQR(
     throw new RangeError(
       `invalid opts: output is ${W}x${W} (max ${maxOutputSize}), reduce border/scale`
     );
-  const map = new Int32Array(W);
-  for (let i = 0; i < W; i++) {
-    const f = Math.floor(i / scale) - border;
-    map[i] = f >= 0 && f < m.size ? f : -1;
-  }
-  const r: Raster = { m, W, map };
+  const r: Raster = { m, W, border, scale };
   if (output === 'raw') return renderRaw(r);
   if (output === 'ascii') return renderAscii(r);
   if (output === 'term') return renderTerm(r);
