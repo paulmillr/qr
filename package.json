@@ -1,6 +1,6 @@
 {
   "name": "qr",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "Minimal zero-dependency QR generator/reader with terminal, GIF, and SVG output",
   "files": [
     "index.js",

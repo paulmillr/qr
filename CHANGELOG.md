@@ -1,5 +1,11 @@
 # Changelog for qr
 
+## 0.7.3 (2026-12-29)
+
+- Encoder: opt-in mixed-mode encoding (`encoding: 'mixed'`) for smaller QR codes (#45)
+- SVG: smaller output by merging adjacent dark modules, add `crispEdges`
+- Decoder: support Kanji mode (Shift JIS) (#48)
+
 ## 0.7.2 (2026-09-28)
 
 - Decoder: additional large speed-up on small symbols, 2x on camera frames
