@@ -242,6 +242,7 @@ for (const [id, name] of Object.entries(ECI_ENCODINGS)) {
 const NUMERIC_LENGTH_BITS = Uint8Array.of(10, 12, 14);
 const ALPHANUMERIC_LENGTH_BITS = Uint8Array.of(9, 11, 13);
 const BYTE_LENGTH_BITS = Uint8Array.of(8, 16, 16);
+const KANJI_LENGTH_BITS = Uint8Array.of(8, 10, 12);
 type PayloadState = {
   position: number;
   data: Uint8Array;
@@ -352,6 +353,20 @@ const Payload = {
           for (let i = 0; i < length; i++) state.bytes[i] = read(8);
           res += decoder.decode(view);
         }
+      } else if (mode === 8) {
+        // ISO/IEC 18004:2024 §7.4.7 packs each Shift JIS pair into 13 bits regardless of ECI.
+        const length = read(KANJI_LENGTH_BITS[cls]);
+        if (length < 0 || state.position + 13 * length > dataLen * 8) return FAIL.data;
+        const sjis = new Uint8Array(2 * length);
+        for (let i = 0; i < length; i++) {
+          const value = read(13);
+          const high = (value / 0xc0) | 0;
+          const low = (value % 0xc0) + 0x40;
+          if (low === 0x7f || low > 0xfc) return FAIL.data;
+          sjis[2 * i] = high + (high < 0x1f ? 0x81 : 0xc1);
+          sjis[2 * i + 1] = low;
+        }
+        res += (ECI_DECODERS[20] || new TextDecoder(ECI_ENCODINGS[20])).decode(sjis);
       } else return FAIL.data;
     }
     if (!parts) return res;

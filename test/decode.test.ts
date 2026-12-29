@@ -859,10 +859,23 @@ for (const [mode, words] of [
       130, 229, 237, 161, 73,
     ],
   ],
+  [
+    'Kanji (0x817F)',
+    [
+      128, 16, 31, 128, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17, 236, 42,
+      212, 28, 6, 171, 1, 80,
+    ],
+  ],
+  [
+    'Kanji (0x81FD)',
+    [
+      128, 16, 94, 128, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17, 236, 165,
+      142, 24, 218, 8, 149, 43,
+    ],
+  ],
 ] as const) {
   it(`decodeQR: rejects an out-of-range ${mode} group`, () => {
-    // These RS-valid v1-low streams exceed the 3/2/1-digit numeric or
-    // 2/1-character alphanumeric group range for their encoded bit width.
+    // RS-valid v1-low streams with a group outside the mode's character range.
     throws(() =>
       readQR(symbolImage(1, 'low', Uint8Array.from(words)))
     );
@@ -922,6 +935,24 @@ it('gh-28 (eci)', () => {
     readQR(readImage('../issues/eci.jpg')),
     'Latin1\t®ÄËÖ¶|\rCyrillic\tфДШлЮЯЩ\rGreek\tΣAβΔΦΩ\rThai\tโก๛ณ๗ฟ\rShiftJIS\t｢ﾓﾄｽｦﾊﾋﾌﾍﾎﾏ｣\rArabic\tلخأضخک\rUTF-8\t條碼字體\rBig5\t圖常用字次\rLatin1End'
   );
+});
+
+it('decodeQR: reads Kanji mode', () => {
+  // v1-low streams: the ISO/IEC 18004 Kanji example, then byte + Kanji + numeric segments.
+  const example = [
+    128, 38, 207, 234, 168, 0, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17, 236, 177, 94,
+    61, 225, 211, 244, 211,
+  ];
+  const mixed = [
+    64, 37, 67, 168, 2, 110, 97, 247, 132, 2, 6, 0, 236, 17, 236, 17, 236, 17, 236, 201, 60, 99,
+    219, 225, 165, 236,
+  ];
+  deepStrictEqual(readQR(symbolImage(1, 'low', Uint8Array.from(example))), '点茗');
+  const image = symbolImage(1, 'low', Uint8Array.from(mixed));
+  deepStrictEqual(readQR(image), 'T:東京03');
+  // Kanji mode has a fixed charset, so textDecoder only gets the byte segment.
+  const textDecoder = (bytes: Uint8Array) => `[${bytes.length}]`;
+  deepStrictEqual(readQR(image, { textDecoder }), '[2]東京03');
 });
 
 it('roundtrip: encode -> decode across versions/ecc/modes/masks', () => {

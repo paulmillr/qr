@@ -299,12 +299,16 @@ are staged to never overlap; comments in the source mark each phase handoff. The
 zig-zag read mirrors the encoder's placement walk and unmasks via the shared
 `maskBits`; Berlekamp-Massey + Chien/Forney correct each block in place.
 
-Payload parsing (`Payload`): numeric/alphanumeric/byte modes with per-class length
-bits. ECI designators are tracked per ISO/IEC 18004 §7.4.3.4 across a prebuilt
-`TextDecoder` table; byte segments are staged into a reusable buffer with
-length-prefix subarray views, so decoding allocates only the result string. Kanji
-(mode 8) is unsupported and fails cleanly. A caller-supplied `textDecoder` gets
-byte segments deferred as `[bytes, eci]` parts, delivered after RS succeeds.
+`Payload` reads numeric, alphanumeric, byte, and Kanji segments using the
+character count width for the symbol version. Kanji mode (8) unpacks each
+13-bit value into a Shift JIS byte pair and decodes the segment with the
+platform's Shift JIS `TextDecoder`, regardless of the active ECI.
+
+For byte segments, the parser tracks ECI designators per ISO/IEC 18004
+§7.4.3.4 and selects a decoder from a prebuilt table. It reuses a byte
+buffer and cached views for each segment length. A caller-supplied
+`textDecoder` receives only byte segments, saved as `[bytes, eci]` pairs
+and delivered after RS succeeds.
 
 ## Scheduling: one generator, two drivers
 
