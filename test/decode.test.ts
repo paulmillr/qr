@@ -924,6 +924,26 @@ it('gh-28 (eci)', () => {
   );
 });
 
+it('decodeQR: reads Kanji mode', () => {
+  // Same reason as gh-28: Bun may not expose the Shift JIS label.
+  if (process.versions.bun) return;
+  // v1-low streams: the ISO/IEC 18004 Kanji example, then byte + Kanji + numeric segments.
+  const example = [
+    128, 38, 207, 234, 168, 0, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17, 236, 177, 94,
+    61, 225, 211, 244, 211,
+  ];
+  const mixed = [
+    64, 37, 67, 168, 2, 110, 97, 247, 132, 2, 6, 0, 236, 17, 236, 17, 236, 17, 236, 201, 60, 99,
+    219, 225, 165, 236,
+  ];
+  deepStrictEqual(readQR(symbolImage(1, 'low', Uint8Array.from(example))), '点茗');
+  const image = symbolImage(1, 'low', Uint8Array.from(mixed));
+  deepStrictEqual(readQR(image), 'T:東京03');
+  // Kanji mode has a fixed charset, so textDecoder only gets the byte segment.
+  const textDecoder = (bytes: Uint8Array) => `[${bytes.length}]`;
+  deepStrictEqual(readQR(image, { textDecoder }), '[2]東京03');
+});
+
 it('roundtrip: encode -> decode across versions/ecc/modes/masks', () => {
   const payloads = {
     numeric: '0123456789012345678901234567890123456789',
