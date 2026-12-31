@@ -286,6 +286,7 @@ const Payload = {
     const read = state.read;
     const cls = version < 10 ? 0 : version < 27 ? 1 : 2;
     let eci = 26;
+    let gs1 = false;
     let res = '';
     const parts: Part[] | undefined = deferText ? [] : undefined;
     while (state.position + 4 <= dataLen * 8) {
@@ -304,6 +305,10 @@ const Payload = {
         }
         continue;
       }
+      if (mode === 5) {
+        gs1 = true;
+        continue;
+      }
       if (mode === 1) {
         let length = read(NUMERIC_LENGTH_BITS[cls]);
         if (length < 0) return FAIL.data;
@@ -320,6 +325,7 @@ const Payload = {
       } else if (mode === 2) {
         let length = read(ALPHANUMERIC_LENGTH_BITS[cls]);
         if (length < 0) return FAIL.data;
+        const start = res.length;
         for (; length >= 2; length -= 2) {
           const value = read(11);
           if (value < 0 || value >= 45 * 45) return FAIL.data;
@@ -330,6 +336,9 @@ const Payload = {
           if (value < 0 || value >= 45) return FAIL.data;
           res += ALPHANUMERIC[value];
         }
+        // ISO/IEC 18004:2024 §7.4.9: in GS1 data `%` is the GS separator, `%%` a literal `%`.
+        if (gs1)
+          res = res.slice(0, start) + res.slice(start).replace(/%%?/g, (m) => m[1] || '\x1d');
       } else if (mode === 4) {
         const length = read(BYTE_LENGTH_BITS[cls]);
         if (length < 0 || state.position + 8 * length > dataLen * 8) return FAIL.data;
