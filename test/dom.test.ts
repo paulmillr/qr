@@ -1796,6 +1796,63 @@ it('QRCamera decodes padded WebCodecs formats with reusable buffers', async () =
   }
 });
 
+it('QRCamera retries VideoFrame after the constructor rejects the first frame', async () => {
+  const previousCreate = document.createElement.bind(document);
+  const previousFrame = Object.getOwnPropertyDescriptor(globalThis, 'VideoFrame');
+  const inputs: string[] = [];
+  let frames = 0;
+  class Scanner {
+    luma = new Uint8Array(24);
+    addImage() {}
+    processImage() {}
+    decode() {
+      return ['OK'];
+    }
+    clean() {}
+  }
+  document.createElement = ((name: string) =>
+    name === 'canvas'
+      ? (new FakeCanvas() as any)
+      : previousCreate(name)) as typeof document.createElement;
+  Object.defineProperty(globalThis, 'VideoFrame', {
+    configurable: true,
+    value: class {
+      format = 'I420';
+      displayWidth = 4;
+      displayHeight = 4;
+      constructor() {
+        if (!frames++) throw new DOMException('Invalid source state', 'InvalidStateError');
+      }
+      allocationSize() {
+        return 24;
+      }
+      async copyTo() {
+        return [{ offset: 0, stride: 4 }];
+      }
+      close() {}
+    },
+  });
+  try {
+    const player = previousCreate('video');
+    Object.defineProperties(player, {
+      readyState: { value: 4 },
+      videoWidth: { value: 4 },
+      videoHeight: { value: 4 },
+    });
+    const camera = new QRCamera(player);
+    const canvas = new QRCanvas({}, { onFrameSource: (input) => inputs.push(input) }, Scanner);
+    const results = [await camera.readFrame(canvas, true), await camera.readFrame(canvas, true)];
+    deepStrictEqual(
+      { results, frames, inputs },
+      { results: ['OK', 'OK'], frames: 2, inputs: ['canvas', 'VideoFrame'] }
+    );
+  } finally {
+    document.createElement = previousCreate;
+    if (previousFrame) Object.defineProperty(globalThis, 'VideoFrame', previousFrame);
+    else delete (globalThis as { VideoFrame?: typeof VideoFrame }).VideoFrame;
+  }
+});
+
 it('QRCamera caches VideoFrame failure until the camera source changes', async () => {
   const previousCreate = document.createElement.bind(document);
   const previousMedia = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
