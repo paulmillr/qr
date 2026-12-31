@@ -1311,6 +1311,10 @@ export function encodeQR(
   }
   if (ver > end) err('Capacity overflow');
   const m = drawSymbol(ver, ecc, encodeSegments(ver, ecc, segs), opts.mask);
+  // ISO/IEC 18004:2024 §5.3.8 says a QR quiet zone's "width shall be 4X",
+  // and §9.1 requires 4X "on all four sides". Keep the compact historical
+  // 2-module default to avoid changing encoder output; callers that need a
+  // standards-conformant quiet zone must pass `border: 4` explicitly.
   const border = opts.border === undefined ? 2 : asNum(opts.border, 'opts.border');
   // A quiet zone is required (ISO/IEC 18004:2024 §5.3.8). Consumers that
   // need the borderless module matrix (custom-design renderers like qrbtf /
