@@ -1059,8 +1059,7 @@ export class QRCamera {
       this.videoFrame = false;
       return this.draw(canvas, fullSize);
     }
-    // Before the first decoded frame the constructor throws, which the fallback
-    // below would read as missing support; the frame is simply not here yet.
+    // No decoded frame yet.
     if (this.player.readyState < 2) return;
     // An async decode still reads the arena; a new frame must not land in it.
     if (this.reading || reader.busy()) return;
@@ -1070,7 +1069,7 @@ export class QRCamera {
     try {
       frame = new VideoFrame(this.player);
     } catch {
-      this.videoFrame = false;
+      // Not cached: Chrome can reject the first frame of a ready player.
       this.reading = false;
       return this.draw(canvas, fullSize);
     }
