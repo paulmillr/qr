@@ -141,8 +141,8 @@ const video = document.querySelector('video');
 const overlay = document.querySelector('canvas'); // positioned over the video; optional
 const canvas = new QRCanvas({ overlay });
 const camera = await rearCamera(video);
-const cancel = frameLoop(() => {
-  const decoded = camera.readFrame(canvas); // undefined until a frame decodes
+const cancel = frameLoop(async () => {
+  const decoded = await camera.readFrame(canvas); // undefined until a frame decodes
   if (decoded !== undefined) {
     console.log(decoded);
     cancel();
