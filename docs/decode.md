@@ -304,6 +304,10 @@ character count width for the symbol version. Kanji mode (8) unpacks each
 13-bit value into a Shift JIS byte pair and decodes the segment with the
 platform's Shift JIS `TextDecoder`, regardless of the active ECI.
 
+FNC1 in first position (mode 5) marks GS1 data. The marker itself is not part of
+the result. In the alphanumeric segments after it, `%` becomes the GS separator
+(`\x1d`) and `%%` becomes `%`; other segments are unchanged.
+
 For byte segments, the parser tracks ECI designators per ISO/IEC 18004
 §7.4.3.4 and selects a decoder from a prebuilt table. It reuses a byte
 buffer and cached views for each segment length. A caller-supplied

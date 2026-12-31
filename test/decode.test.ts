@@ -955,6 +955,28 @@ it('decodeQR: reads Kanji mode', () => {
   deepStrictEqual(readQR(image, { textDecoder }), '[2]東京03');
 });
 
+it('decodeQR: reads GS1 (FNC1 in first position)', () => {
+  // v1-low streams: numeric + alphanumeric, byte + alphanumeric.
+  const fields = [
+    81, 4, 0, 174, 216, 110, 38, 64, 3, 32, 64, 45, 57, 186, 192, 28, 128, 236, 17, 89, 221, 119,
+    134, 7, 18, 39,
+  ];
+  const percent = [
+    84, 5, 50, 49, 99, 37, 29, 32, 56, 45, 61, 26, 230, 96, 236, 17, 236, 17, 236, 198, 68, 66, 214,
+    161, 230, 32,
+  ];
+  deepStrictEqual(
+    readQR(symbolImage(1, 'low', Uint8Array.from(fields))),
+    '010950110153000310AB\x1d21C'
+  );
+  const image = symbolImage(1, 'low', Uint8Array.from(percent));
+  deepStrictEqual(readQR(image), '21c%\x1d10A%B\x1d');
+  const textDecoder = (bytes: Uint8Array) => `[${bytes.length}]`;
+  deepStrictEqual(readQR(image, { textDecoder }), '[5]10A%B\x1d');
+  const plain = matrixToImage(encodeQR('100%OFF%%', 'raw', { border: 4 }), 4);
+  deepStrictEqual(readQR(plain), '100%OFF%%');
+});
+
 it('roundtrip: encode -> decode across versions/ecc/modes/masks', () => {
   const payloads = {
     numeric: '0123456789012345678901234567890123456789',
