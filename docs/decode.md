@@ -70,9 +70,9 @@ so decoding several QR codes in one image should be an option.
 Scope: `src/decode.ts` (`decodeQR`, `decodeQRBatch`, `_QRScanner`). The file is
 self-contained except for the spec knowledge it imports from `src/index.ts` —
 `BYTES`, `ECC_BLOCKS`, `ECC_LEVELS`, `WORDS_PER_BLOCK`, `ALPHANUMERIC`,
-`formatBits`, `versionBits`, `popcnt`, `GF256`, `maskBits`. Those are exported
-with a `_` prefix and never copied, so there is one source of spec truth. Measured
-latency/accuracy/bundle numbers live in `benchmark/README.md`
+`formatBits`, `versionBits`, `popcnt`, `GF256`, `maskBits`, `rsCached`. Those are
+exported with a `_` prefix and never copied, so there is one source of spec truth. Measured
+latency/accuracy/bundle numbers live in the root `README.md`
 (`npm run benchmark`, `benchmark:quality`). We do not repeat them here — this file
 is about structure and rationale.
 
@@ -106,16 +106,17 @@ not control the camera, the image format, or how much conversion already happene
 so it overfits. Instead of retrying binarizations, we stay with one fixed
 binarization and retry different finder triples on different pyramid layers.
 
-The per-frame path targets **zero allocations**. Every buffer is preallocated in
-the `_QRScanner` constructor for `maxSize`. Hot helpers are written so V8
+The per-frame path targets **zero allocations**. Image-sized buffers are
+preallocated in the `_QRScanner` constructor for `maxSize`; finder records and
+symbol-sized scratch grow on demand and are then reused. Hot helpers are written so V8
 scalar-replaces their return objects — we verified this with TurboFan
 escape-analysis listings, and comments in the source mark the spots where an
 iterator or object allocation had survived. Control-flow failures are frozen
 singleton `Error` *values* (the `FAIL` map), not throws, so the hot path never
 pays for stack capture. `decodeQR` throws a fresh Error only at the API boundary.
 
-`multiPass` is kept for source compatibility but is a no-op — the fixed pyramid
-scan treats every input the same way. Effort is now two orthogonal options:
+The fixed pyramid scan treats every input the same way. Effort is two orthogonal
+options:
 `effort` (how many retry triples may be attempted; default 1 = only the mandatory
 attempt; `Infinity` allowed) and `timeLimit` (wall-clock milliseconds available to
 retries; default one 60-FPS frame; `Infinity` allowed).
@@ -125,10 +126,10 @@ retries; default one 60-FPS frame; `Infinity` allowed).
 Scanner lifecycle:
 
 ```
-_QRScanner(maxSize)           preallocates every arena: native luma, up to 4
-  │                           pyramid layers (luma, blocks, cuts, packed bitmap,
-  │                           finder records, retry-set heap), grid/tmp scratch,
-  │                           RS + payload buffers
+_QRScanner(maxSize)           preallocates native luma and up to 4 pyramid
+  │                           layers (luma, blocks, cuts, packed bitmap,
+  │                           retry-set heap); finder records, grid/tmp, RS and
+  │                           payload buffers grow on demand
   ├─ addImage / processImage  copyLuma into the native arena (packed RGB(A),
   │                           planar Y incl. 10/12-bit, or zero-copy when the
   │                           caller wrote luma directly, e.g. QRCamera's
@@ -160,7 +161,7 @@ scan()
             ├─ projectWith    dimension candidates {est, mean, est±4}, then per
             │    │            candidate:
             │    ├─ BR corner    perspective 4th corner / bitmap aligner search
-            │    ├─ timing gate  2·size projected samples must agree ≥75%
+            │    ├─ timing gate  2·(size-16) samples: ≥75% agree or one perfect track
             │    ├─ v<7          global projection; on failure, fine-plane retry
             │    │               against native luma
             │    └─ v7+          confirm (timing + version word) → tiled
@@ -193,12 +194,12 @@ previous one — a x2 reduction costs 25% of the layer above, so the whole pyram
 is ~33% extra work, and it buys a fast path for large, clearly visible symbols.
 
 Per 8x8 block we take sum/min/max of luma and derive a cut: the mean, or `min/2`
-for low-contrast blocks (`max-min <= 24`). If even the darkest sample is brighter
-than that, the cut is pulled up to a weighted average of already-computed neighbor
-cuts — this keeps flat regions classified against their surroundings (the ZXing
+for low-contrast blocks (`max-min <= 24`). If the darkest sample of such a block is
+below the weighted average of already-computed neighbor cuts, that average is used
+instead — this keeps flat regions classified against their surroundings (the ZXing
 hybrid rule, with predecessor propagation). Block cuts are then 5x5-smoothed, and
 each block's 8x8 pixels are thresholded into a **packed 1-bit bitmap**
-(`Uint32Array`, one word = 32 pixels — packing pays in word-at-a-time traversal,
+(`Int32Array`, one word = 32 pixels — packing pays in word-at-a-time traversal,
 not just storage). The smoothed cuts are *also* kept per block (`Int16Array`),
 because projection later re-thresholds raw luma through them instead of reading
 the bitmap (see "planes" below).
@@ -245,7 +246,7 @@ most camera-resolution frames succeed at a fraction of the pixels.
 
 Before projection a triple may get refinement. Large blurred symbols (detected via
 edge pitch on rotated tall symbols) get a grayscale **template refit**
-(`fitPattern`, an axis-independent 5x5-template scan over sub-pitch scales).
+(`fitPattern`, a per-axis 1:1:3:1:1 strip fit at 0.5–1.5× of the pitch).
 Otherwise a failed projection retries once after a plain cross-refinement pass.
 
 ## Projection + sampling (`projectWith`)
@@ -266,9 +267,10 @@ for an isolated ~1-module dark run (`findBasicAlign`). Data can look like an
 aligner, so the affine estimate is also tried when the aligned attempt fails.
 
 Every candidate homography must first pass the **timing tracks** (row/column 6):
-2·size projected samples must agree with the checkerboard at ≥75%, and we abort
-the moment the gate becomes unreachable. A wrong triple or dimension reads ~50%
-and dies within 2·size samples instead of paying size² + zigzag + Reed-Solomon.
+of 2·(size-16) projected samples, ≥75% must match the alternating pattern, or one
+whole track must match perfectly. We abort the moment both become unreachable. A
+wrong triple or dimension reads ~50% and dies within those samples instead of
+paying size² + zigzag + Reed-Solomon.
 (The format word cannot serve as this gate: at hamming ≤3 over 64 candidates it
 matches random bits almost surely.)
 
@@ -331,7 +333,7 @@ delay does not eat the `timeLimit` budget.
 retry budget and deadline. A decoded symbol writes its projected region into its
 own now-dead finder records (no allocation) and marks those finders consumed. On
 every layer, finder candidates that fall inside any decoded region (an affine test
-with one-module padding, coordinates mapped across layer scales) are excluded from
+reaching the symbol edge, coordinates mapped across layer scales) are excluded from
 future picks and schedules. `decodeQRBatch` isolates per-image errors, so one bad
 image cannot discard neighboring results.
 
@@ -346,10 +348,9 @@ the sampled grid as a 1px/module RGBA image. `imageOnBitmap` (debug) fires per
 binarized layer with exactly what detection sees. Precision of the reported points
 varies with the winning layer.
 
-Known gap: an exception thrown by a user callback inside the retry loop is
-swallowed by the per-triple failure path instead of propagating. We accepted that
-to avoid rethrow plumbing; it is irrelevant for `QRCanvas`'s fail-soft camera
-loop.
+An exception thrown by a user callback propagates out of `decodeQR`.
+`decodeQRBatch` records it as that image's error, and `QRCanvas` treats the frame
+as a miss.
 
 ## Privacy / lifecycle
 

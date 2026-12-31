@@ -5,7 +5,7 @@ Scope: `src/index.ts` (`encodeQR`).
 We optimize for bundle size and repeat-encode speed together. Every speed feature
 in this file paid for its bytes in a per-change measurement; the ones that did not
 are listed under "Deliberately not implemented". Bundle sizes and speed numbers
-live in `benchmark/README.md` (`npm run benchmark`). We do not repeat them here —
+live in the root `README.md` (`npm run benchmark`). We do not repeat them here —
 they go stale. This file is about structure and rationale.
 
 ## Pipeline
@@ -15,14 +15,14 @@ encodeQR(text, output, opts)
   ├─ validate opts (ecc / encoding / mask / border / scale)
   ├─ detectType(text)            numeric ⊂ alphanumeric ⊂ byte (no kanji/ECI),
   │                              via ALNUM_VAL charCode LUT. Single segment
-  │                              only — deliberate anti-fingerprinting (see
-  │                              README Security); do NOT "optimize" into
-  │                              mixed segments
-  ├─ version pick                `encodedBits` computed arithmetically from
+  │                              by default — deliberate anti-fingerprinting
+  │                              (see README Security); mixed segments are
+  │                              opt-in (`encoding: 'mixed'`, segmentText)
+  ├─ version pick                bit length computed arithmetically from
   │                              payload length + mode; smallest version read
   │                              straight off the capacity tables, so the
   │                              payload is never encoded speculatively
-  ├─ encodeData(ver, ecc, ...)   mode+length header → payload bits (MSB-first
+  ├─ encodeSegments(ver, ...)    mode+length header → payload bits (MSB-first
   │                              bit accumulator, byte-at-a-time flush) →
   │                              padding → RS parity per block (cached
   │                              256×n product table) → block interleaving
@@ -43,7 +43,7 @@ encodeQR(text, output, opts)
 ```
 
 `Mat` is the packed bit matrix everything above draws into:
-`{ size, words, v: Uint32Array }` — LSB-first bits, `words = ceil(size/32)` u32 per
+`{ size, words, v: Int32Array }` — LSB-first bits, `words = ceil(size/32)` i32 per
 row. Invariant: bits at `x >= size` stay zero. The penalty scanners rely on that.
 `matGet`/`matSet` are the readable general path; the zigzag walk and the mask XOR
 touch `v` directly.
@@ -114,32 +114,31 @@ format's hot loop. Do not refold them.
 - `gif` writes an uncompressed GIF87a directly (fixed 2-entry palette, raw LZW
   clear-code stream, 126-pixel chunks). Pixels come from a per-module-row 0/1
   buffer, rebuilt only when the module row changes — border rows and
-  scale-repeated rows reuse it — and block-copied in spans bounded by the LZW
-  chunk boundaries. The span copy is the load-bearing part: a row buffer with a
-  per-pixel emit loop measured as no win at all.
+  scale-repeated rows reuse it — block-copied into the unused tail of the output,
+  then spread into LZW chunks with `copyWithin`. The block copies are the
+  load-bearing part: a row buffer with a per-pixel emit loop measured as no win
+  at all.
 - `data-url` wraps the same GIF via native `toBase64` (ES2026) where available,
   chunked `btoa` elsewhere. The fallback is not a hot spot: after the split,
   data-url measures within ~1 µs of gif even on fallback engines. An apparent
   ~40 µs "base64 cost" in the old monolith was really cross-format JIT coupling.
-- `svg` (with `optimize`, the default) merges modules into relative-move path
-  segments. The remaining cost is emitting a string per dark module, and the only
-  way to reduce it is changing the emitted path format — a compatibility
-  decision, not an optimization.
+- `svg` (with `optimize`, the default) merges each horizontal run of dark modules
+  into one path rectangle, using relative moves where they are shorter. Commands
+  for common short runs are cached (`svgCache`).
 - `ascii` emits half-blocks two rows at a time; `term` emits two spaces per
   module.
 
 ### 4. Reed–Solomon, sized for encoding only
 
-The encoder RS (`rsGenerator`/`rsCached`/`rsEcc`) is not shared with the decoder's
-corrector — only the `GF256` field is. Its log/exp tables are built in a
+The decoder's corrector shares only the `GF256` field and the `rsCached` products,
+which it uses to detect intact blocks. The log/exp tables are built in a
 `/* @__PURE__ */` IIFE, so bundlers can drop them when a consumer needs neither RS
 side. The EXP table is doubled, so a product of two logs indexes it without a mod.
 
 `rsCached(eccWords)` lazily builds, per parity length, the generator plus a 256×n
 table of all coefficient×feedback products (`RS_CACHE`). Every block and every
 later encode at that length shares it, and the `rsEcc` hot loop becomes a fused
-shift-XOR-lookup pass with no backward pass. The table-less fallback (the original
-`copyWithin` LFSR) stays for direct `_tests.rsEcc` use with arbitrary generators.
+shift-XOR-lookup pass with no backward pass, four coefficients per word.
 Parity runs over `subarray` views of the codeword buffer, so splitting into blocks
 allocates no copies.
 
@@ -150,7 +149,8 @@ mode) the UTF-8 buffer. The symbol matrices are **not** allocated per encode —
 `drawSymbol` works in the four matrices pooled in SymCache, and `transposeMat`
 uses a shared 32-word tile (`TRANSPOSE_TMP`). Module-level retained state is all
 caches: `symCache` (single version slot, ~190KB worst case), `RS_CACHE` (256×n per
-parity length used), `POP16` + `GF256` + `ALNUM_VAL` (fixed LUTs).
+parity length used), `svgCache` (single output size), and fixed LUTs such as
+`POP16`, `GF256` and `ALNUM_VAL`.
 
 One consequence of the pooling: the returned `raw`/string/gif outputs never alias
 the pooled matrices, and `drawSymbol`'s result must be fully consumed before the
@@ -159,13 +159,12 @@ serializes before returning.
 
 ## Deliberately not implemented
 
-- **Single-segment encoding only.** Mixed numeric/alphanumeric/byte segmentation
-  would shave a few % off symbol size, but it fingerprints the encoder (README
-  Security). Not an oversight.
+- **Making mixed segmentation the default.** It can shrink the symbol, but it
+  fingerprints the encoder (README Security). Not an oversight: it stays opt-in
+  through `encoding: 'mixed'`.
 - The tri-state `Bitmap` drawing DSL and verbose validation messages.
 - Shared fillRow row-expansion for the string renderers, the base64 TextDecoder
   fallback, and a `TextEncoder` singleton — measured during the 0.7.0 rewrite and
   excluded: the wins did not cover their bytes.
-- Known headroom: svg path emission (~70% of svg time, blocked on output-format
-  compatibility, see above) and ~5–10 µs per string format from fillRow.
+- Known headroom: `term` still reads every pixel through `dark()`.
 
