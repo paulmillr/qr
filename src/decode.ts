@@ -287,10 +287,11 @@ const Payload = {
     const cls = version < 10 ? 0 : version < 27 ? 1 : 2;
     let eci = 26;
     let gs1 = false;
+    let hasData = false;
     let res = '';
     const parts: Part[] | undefined = deferText ? [] : undefined;
     while (state.position + 4 <= dataLen * 8) {
-      const mode = read(4);
+      let mode = read(4);
       if (!mode) break;
       if (mode === 7) {
         const b0 = read(8);
@@ -306,9 +307,12 @@ const Payload = {
         continue;
       }
       if (mode === 5) {
+        // FNC1 follows any initial ECI and immediately precedes the first data mode.
+        if (hasData) return FAIL.data;
         gs1 = true;
-        continue;
+        mode = read(4);
       }
+      hasData = true;
       if (mode === 1) {
         let length = read(NUMERIC_LENGTH_BITS[cls]);
         if (length < 0) return FAIL.data;

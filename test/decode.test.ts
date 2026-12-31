@@ -956,7 +956,7 @@ it('decodeQR: reads Kanji mode', () => {
 });
 
 it('decodeQR: reads GS1 (FNC1 in first position)', () => {
-  // v1-low streams: numeric + alphanumeric, byte + alphanumeric, ECI + two alphanumeric segments.
+  // v1-low streams with numeric, byte, and alphanumeric segments.
   const fields = [
     81, 4, 0, 174, 216, 110, 38, 64, 3, 32, 64, 45, 57, 186, 192, 28, 128, 236, 17, 89, 221, 119,
     134, 7, 18, 39,
@@ -971,15 +971,51 @@ it('decodeQR: reads GS1 (FNC1 in first position)', () => {
   );
   const image = symbolImage(1, 'low', Uint8Array.from(percent));
   deepStrictEqual(readQR(image), '21c%\x1d10A%B\x1d');
+  // Initial ECI precedes FNC1. A later ECI change must preserve GS1 mode.
   const segments = [
-    87, 26, 32, 56, 45, 61, 1, 108, 178, 2, 109, 68, 132, 0, 236, 17, 236, 17, 236, 166, 234, 144,
-    24, 122, 55, 80,
+    113, 165, 32, 56, 45, 61, 1, 108, 178, 2, 109, 68, 132, 0, 236, 17, 236, 17, 236, 154, 184, 85,
+    218, 221, 13, 61,
   ];
   deepStrictEqual(readQR(symbolImage(1, 'low', Uint8Array.from(segments))), '10A\x1d21B%C\x1d');
+  const laterECI = [
+    82, 3, 130, 211, 208, 22, 203, 113, 162, 2, 109, 68, 132, 0, 236, 17, 236, 17, 236, 171, 242,
+    33, 94, 201, 204, 190,
+  ];
+  deepStrictEqual(readQR(symbolImage(1, 'low', Uint8Array.from(laterECI))), '10A\x1d21B%C\x1d');
   const textDecoder = (bytes: Uint8Array) => `[${bytes.length}]`;
   deepStrictEqual(readQR(image, { textDecoder }), '[5]10A%B\x1d');
   const plain = matrixToImage(encodeQR('100%OFF%%', 'raw', { border: 4 }), 4);
   deepStrictEqual(readQR(plain), '100%OFF%%');
+});
+
+it('decodeQR: rejects misplaced or repeated FNC1 indicators', () => {
+  // v1-low streams with valid parity. FNC1 must immediately precede the first data mode.
+  for (const words of [
+    // Byte data, FNC1, alphanumeric data.
+    [
+      64, 37, 130, 85, 32, 56, 45, 61, 1, 108, 176, 236, 17, 236, 17, 236, 17, 236, 17, 182, 196,
+      40, 248, 36, 234, 11,
+    ],
+    // FNC1 twice, alphanumeric data.
+    [
+      85, 32, 56, 45, 61, 1, 108, 176, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17, 236, 146, 138,
+      94, 48, 131, 0, 100,
+    ],
+    // Initial ECI incorrectly placed between FNC1 and the first data mode.
+    [
+      87, 26, 32, 56, 45, 61, 1, 108, 178, 2, 109, 68, 132, 0, 236, 17, 236, 17, 236, 166, 234, 144,
+      24, 122, 55, 80,
+    ],
+    // FNC1, terminator.
+    [
+      80, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17, 161, 206,
+      49, 214, 213, 34, 210,
+    ],
+  ]) {
+    const image = symbolImage(1, 'low', Uint8Array.from(words));
+    throws(() => readQR(image));
+    throws(() => readQR(image, { textDecoder: () => 'byte' }));
+  }
 });
 
 it('roundtrip: encode -> decode across versions/ecc/modes/masks', () => {
